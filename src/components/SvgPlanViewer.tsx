@@ -23,6 +23,15 @@ import type {
   VisualPreferences,
   ZoneEntity,
 } from '../types/cad';
+import {
+  buildSpatialIndex,
+  computeSvgPathBounds,
+  rectContains,
+  zoneBoundsToSvg,
+  type SpatialBounds,
+  type SpatialIndex,
+  type SpatialItem,
+} from '../utils/spatialIndex';
 import { buildDynamicLegend, resolveZoneVisualStyle } from '../utils/symbology';
 import { DynamicLegend } from './DynamicLegend';
 
@@ -55,6 +64,39 @@ interface ViewBoxRect {
   h: number;
 }
 
+interface ZoneStyleEntry {
+  key: string;
+  fillHex: string;
+  strokeHex: string;
+}
+
+const OVERSCAN_RATIO = 0.28;
+const ZOOM_RECOMMIT_RATIO = 0.22;
+const WHEEL_COMMIT_DELAY_MS = 95;
+const MAX_SIMULTANEOUS_LABELS = 160;
+const MINIMAP_WIDTH_PX = 184;
+const MINIMAP_HEIGHT_PX = 108;
+
+function expandViewBox(v: ViewBoxRect, ratio: number): SpatialBounds {
+  const padX = v.w * ratio;
+  const padY = v.h * ratio;
+  return {
+    minX: v.x - padX,
+    minY: v.y - padY,
+    maxX: v.x + v.w + padX,
+    maxY: v.y + v.h + padY,
+  };
+}
+
+function viewBoxToBounds(v: ViewBoxRect): SpatialBounds {
+  return {
+    minX: v.x,
+    minY: v.y,
+    maxX: v.x + v.w,
+    maxY: v.y + v.h,
+  };
+}
+
 function computePolygonMetrics(pts: Point2D[]): { area: number; perimeter: number } {
   if (pts.length < 2) return { area: 0, perimeter: 0 };
   let perimeter = 0;
@@ -70,6 +112,347 @@ function computePolygonMetrics(pts: Point2D[]): { area: number; perimeter: numbe
   }
   return { area: Math.abs(sum) / 2, perimeter };
 }
+
+interface BackgroundLayerProps {
+  entities: BackgroundEntity[];
+  backgroundOpacity: number;
+  darkMode: boolean;
+  strokeScale: number;
+}
+
+const VirtualizedBackgroundLayer = React.memo(function VirtualizedBackgroundLayer({
+  entities,
+  backgroundOpacity,
+  darkMode,
+  strokeScale,
+}: BackgroundLayerProps) {
+  return (
+    <g opacity={backgroundOpacity} pointerEvents="none">
+      {entities.map((bg) => (
+        <g key={bg.id}>
+          {bg.d && (
+            <path
+              d={bg.d}
+              fill={bg.fill ?? 'none'}
+              stroke={darkMode && bg.stroke === '#0F172A' ? '#CBD5E1' : bg.stroke}
+              strokeWidth={Math.max(bg.strokeWidth, strokeScale * 0.65)}
+              strokeDasharray={bg.dashArray}
+              opacity={bg.opacity ?? 1}
+            />
+          )}
+          {bg.label && bg.labelPosition && bg.labelVariant === 'callout' && (
+            <g transform={`translate(${bg.labelPosition.x}, ${-bg.labelPosition.y})`}>
+              <circle
+                r={Math.max(3.2, strokeScale * 6)}
+                fill={bg.labelColor ?? '#64748B'}
+                stroke="#FFFFFF"
+                strokeWidth={strokeScale * 0.8}
+              />
+              <text
+                textAnchor="middle"
+                dominantBaseline="central"
+                fill="#FFFFFF"
+                fontSize={Math.max(2.6, strokeScale * 4.8)}
+                fontWeight="700"
+                fontFamily="var(--font-sans)"
+              >
+                {bg.label}
+              </text>
+            </g>
+          )}
+          {bg.label &&
+            bg.labelPosition &&
+            (bg.labelVariant === 'badge-left' || bg.labelVariant === 'badge-right') && (
+              <g transform={`translate(${bg.labelPosition.x}, ${-bg.labelPosition.y})`}>
+                <rect
+                  x={-16}
+                  y={-2.8}
+                  width={32}
+                  height={5.6}
+                  rx={1.2}
+                  fill={bg.labelColor ?? '#0284C7'}
+                />
+                <text
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                  fill="#FFFFFF"
+                  fontSize={2.3}
+                  fontWeight="600"
+                  fontFamily="var(--font-mono)"
+                >
+                  {bg.label}
+                </text>
+              </g>
+            )}
+        </g>
+      ))}
+    </g>
+  );
+});
+
+interface ZoneLayerProps {
+  zones: ZoneEntity[];
+  zoneStyles: Map<string, ZoneStyleEntry>;
+  selectedIds: Set<string>;
+  hoveredId: string | null;
+  deltaHighlights?: DeltaHighlightMap;
+  showDeltaOverlay: boolean;
+  showLabels: boolean;
+  showAreaLabels: boolean;
+  labelVisibleIds: Set<string>;
+  darkMode: boolean;
+  strokeScale: number;
+  disableTransitions: boolean;
+  onHoverZone: (uuid: string | null) => void;
+  onZoneClick: (uuid: string, e: React.MouseEvent<SVGPathElement>) => void;
+}
+
+const VirtualizedZoneLayer = React.memo(function VirtualizedZoneLayer({
+  zones,
+  zoneStyles,
+  selectedIds,
+  hoveredId,
+  deltaHighlights,
+  showDeltaOverlay,
+  showLabels,
+  showAreaLabels,
+  labelVisibleIds,
+  darkMode,
+  strokeScale,
+  disableTransitions,
+  onHoverZone,
+  onZoneClick,
+}: ZoneLayerProps) {
+  const pathClass = disableTransitions
+    ? 'cursor-pointer'
+    : 'transition-opacity duration-150 cursor-pointer';
+
+  return (
+    <g>
+      {zones.map((zone) => {
+        const isSelected = selectedIds.has(zone.uuid);
+        const isHovered = hoveredId === zone.uuid;
+        const deltaKind = showDeltaOverlay ? deltaHighlights?.[zone.uuid] : undefined;
+        const style = zoneStyles.get(zone.uuid);
+        const hasAnomaly =
+          zone.validationStatus === 'ANOMALY' ||
+          (zone.anomalies?.some((a) => !a.resolved && a.severity === 'critical') ?? false);
+        const strokeHex = isSelected
+          ? '#0284C7'
+          : deltaKind === 'added'
+            ? '#10B981'
+            : deltaKind === 'updated'
+              ? '#F59E0B'
+              : isHovered
+                ? '#0EA5E9'
+                : hasAnomaly
+                  ? '#DC2626'
+                  : style?.strokeHex ?? '#64748B';
+
+        const renderLabel = showLabels && labelVisibleIds.has(zone.uuid);
+
+        return (
+          <g key={zone.uuid}>
+            <path
+              id={`zone-${zone.uuid}`}
+              data-handle={zone.handle}
+              data-layer={zone.layer}
+              data-code={zone.code}
+              d={zone.geometry.d}
+              fillRule={zone.geometry.fillRule}
+              fill={style?.fillHex ?? '#94A3B8'}
+              fillOpacity={isSelected ? 0.85 : isHovered ? 0.78 : deltaKind ? 0.82 : 0.65}
+              stroke={strokeHex}
+              strokeDasharray={
+                hasAnomaly && !isSelected && !deltaKind
+                  ? `${strokeScale * 2} ${strokeScale}`
+                  : deltaKind === 'added'
+                    ? `${strokeScale * 2.5} ${strokeScale * 1.1}`
+                    : undefined
+              }
+              strokeWidth={
+                isSelected
+                  ? strokeScale * 2.3
+                  : deltaKind
+                    ? strokeScale * 2.4
+                    : isHovered
+                      ? strokeScale * 1.6
+                      : hasAnomaly
+                        ? strokeScale * 1.25
+                        : strokeScale * 0.7
+              }
+              className={pathClass}
+              onMouseEnter={() => onHoverZone(zone.uuid)}
+              onMouseLeave={() => onHoverZone(null)}
+              onClick={(e) => onZoneClick(zone.uuid, e)}
+            />
+            {deltaKind && (
+              <circle
+                cx={zone.centroid.x}
+                cy={-zone.centroid.y}
+                r={strokeScale * 4.5}
+                fill="none"
+                stroke={deltaKind === 'added' ? '#10B981' : '#F59E0B'}
+                strokeWidth={strokeScale * 0.9}
+                pointerEvents="none"
+                className="animate-ping"
+                style={{ transformOrigin: `${zone.centroid.x}px ${-zone.centroid.y}px` }}
+              />
+            )}
+            {renderLabel && (
+              <g pointerEvents="none">
+                <text
+                  x={zone.centroid.x}
+                  y={-zone.centroid.y - (showAreaLabels ? strokeScale * 2.1 : 0)}
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                  fill={darkMode ? '#F8FAFC' : '#0F172A'}
+                  stroke={darkMode ? 'rgba(15,23,42,0.75)' : 'rgba(255,255,255,0.85)'}
+                  strokeWidth={strokeScale * 0.9}
+                  paintOrder="stroke"
+                  fontSize={Math.min(3.2, Math.max(1.3, strokeScale * 3.8))}
+                  fontWeight="600"
+                  fontFamily="var(--font-mono)"
+                >
+                  {zone.code}
+                </text>
+                {showAreaLabels && (
+                  <text
+                    x={zone.centroid.x}
+                    y={-zone.centroid.y + strokeScale * 2.6}
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                    fill={darkMode ? '#CBD5E1' : '#334155'}
+                    stroke={darkMode ? 'rgba(15,23,42,0.75)' : 'rgba(255,255,255,0.85)'}
+                    strokeWidth={strokeScale * 0.7}
+                    paintOrder="stroke"
+                    fontSize={Math.min(2.4, Math.max(1.0, strokeScale * 2.8))}
+                    fontFamily="var(--font-mono)"
+                  >
+                    {zone.area.toFixed(1)} m²
+                  </text>
+                )}
+              </g>
+            )}
+          </g>
+        );
+      })}
+    </g>
+  );
+});
+
+interface MinimapCanvasProps {
+  zones: ZoneEntity[];
+  viewBox: PlanDocument['viewBox'];
+  selectedIds: Set<string>;
+  deltaHighlights?: DeltaHighlightMap;
+  showDeltaOverlay: boolean;
+  darkMode: boolean;
+}
+
+/**
+ * Renders the static minimap zone geometry onto a HiDPI HTML5 Canvas using Path2D
+ * so thousands of entities never inflate the SVG DOM or slow down pan/zoom frames.
+ */
+const MinimapCanvasLayer = React.memo(function MinimapCanvasLayer({
+  zones,
+  viewBox,
+  selectedIds,
+  deltaHighlights,
+  showDeltaOverlay,
+  darkMode,
+}: MinimapCanvasProps) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const pathCache = useMemo(() => {
+    if (typeof Path2D === 'undefined') return null;
+    const map = new Map<string, Path2D>();
+    for (let i = 0; i < zones.length; i++) {
+      const z = zones[i];
+      if (!z.geometry.d) continue;
+      try {
+        map.set(z.uuid, new Path2D(z.geometry.d));
+      } catch {
+        // ignore malformed SVG path strings
+      }
+    }
+    return map;
+  }, [zones]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const targetW = Math.round(MINIMAP_WIDTH_PX * dpr);
+    const targetH = Math.round(MINIMAP_HEIGHT_PX * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, targetW, targetH);
+
+    const vbW = Math.max(1e-6, viewBox.width);
+    const vbH = Math.max(1e-6, viewBox.height);
+    const scale = Math.min(targetW / vbW, targetH / vbH);
+    const offsetX = (targetW - vbW * scale) * 0.5;
+    const offsetY = (targetH - vbH * scale) * 0.5;
+
+    ctx.translate(offsetX - viewBox.minX * scale, offsetY - viewBox.minY * scale);
+    ctx.scale(scale, scale);
+
+    const baseFill = darkMode ? 'rgba(71, 85, 105, 0.62)' : 'rgba(148, 163, 184, 0.62)';
+    const selectedFill = 'rgba(2, 132, 199, 0.92)';
+    const addedFill = 'rgba(16, 185, 129, 0.92)';
+    const updatedFill = 'rgba(245, 158, 11, 0.92)';
+
+    const highlighted: ZoneEntity[] = [];
+
+    ctx.fillStyle = baseFill;
+    for (let i = 0; i < zones.length; i++) {
+      const z = zones[i];
+      const isSel = selectedIds.has(z.uuid);
+      const dKind = showDeltaOverlay ? deltaHighlights?.[z.uuid] : undefined;
+      if (isSel || dKind) {
+        highlighted.push(z);
+        continue;
+      }
+      const p2d = pathCache?.get(z.uuid);
+      if (p2d) {
+        ctx.fill(p2d, z.geometry.fillRule);
+      } else {
+        const b = zoneBoundsToSvg(z.boundingBox);
+        ctx.fillRect(b.minX, b.minY, Math.max(b.maxX - b.minX, 1 / scale), Math.max(b.maxY - b.minY, 1 / scale));
+      }
+    }
+
+    for (let i = 0; i < highlighted.length; i++) {
+      const z = highlighted[i];
+      const isSel = selectedIds.has(z.uuid);
+      const dKind = showDeltaOverlay ? deltaHighlights?.[z.uuid] : undefined;
+      ctx.fillStyle = isSel ? selectedFill : dKind === 'added' ? addedFill : updatedFill;
+      const p2d = pathCache?.get(z.uuid);
+      if (p2d) {
+        ctx.fill(p2d, z.geometry.fillRule);
+      } else {
+        const b = zoneBoundsToSvg(z.boundingBox);
+        ctx.fillRect(b.minX, b.minY, Math.max(b.maxX - b.minX, 2 / scale), Math.max(b.maxY - b.minY, 2 / scale));
+      }
+    }
+  }, [zones, pathCache, viewBox, selectedIds, deltaHighlights, showDeltaOverlay, darkMode]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      width={MINIMAP_WIDTH_PX}
+      height={MINIMAP_HEIGHT_PX}
+      className="w-full h-[108px] block pointer-events-none"
+    />
+  );
+});
 
 export function SvgPlanViewer({
   plan,
@@ -92,7 +475,13 @@ export function SvgPlanViewer({
   const lang = prefs.language;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const gridRectRef = useRef<SVGRectElement | null>(null);
   const minimapRef = useRef<SVGSVGElement | null>(null);
+  const minimapRectRef = useRef<SVGRectElement | null>(null);
+  const zoomReadoutRef = useRef<HTMLSpanElement | null>(null);
+  const coordSepRef = useRef<HTMLSpanElement | null>(null);
+  const coordReadoutRef = useRef<HTMLSpanElement | null>(null);
+  const tooltipRef = useRef<HTMLDivElement | null>(null);
 
   const initialVb: ViewBoxRect = {
     x: plan.viewBox.minX,
@@ -101,7 +490,17 @@ export function SvgPlanViewer({
     h: plan.viewBox.height,
   };
 
-  const [vb, setVb] = useState<ViewBoxRect>(initialVb);
+  // `culledVb` is the React-committed viewport driving spatial index queries and LOD.
+  // `liveVbRef` tracks the exact 60fps camera position directly on the DOM via rAF.
+  const [culledVb, setCulledVb] = useState<ViewBoxRect>(initialVb);
+  const liveVbRef = useRef<ViewBoxRect>(initialVb);
+  const overscanRef = useRef<SpatialBounds>(expandViewBox(initialVb, OVERSCAN_RATIO));
+  const committedZoomWRef = useRef<number>(initialVb.w);
+  const rafIdRef = useRef<number | null>(null);
+  const wheelCommitTimerRef = useRef<number | null>(null);
+  const lastCursorPxRef = useRef<{ x: number; y: number } | null>(null);
+
+  const [viewportPx, setViewportPx] = useState<{ w: number; h: number }>({ w: 1200, h: 720 });
   const [showGrid, setShowGrid] = useState(true);
   const [showLabels, setShowLabels] = useState(true);
   const [showAreaLabels, setShowAreaLabels] = useState(false);
@@ -114,8 +513,6 @@ export function SvgPlanViewer({
   const [marqueeEnd, setMarqueeEnd] = useState<Point2D | null>(null);
   const [hiddenLegendKeys, setHiddenLegendKeys] = useState<Set<string>>(() => new Set());
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [cursorWcs, setCursorWcs] = useState<Point2D | null>(null);
-  const [tooltipPos, setTooltipPos] = useState<{ x: number; y: number } | null>(null);
 
   const dragRef = useRef<{
     dragging: boolean;
@@ -132,16 +529,127 @@ export function SvgPlanViewer({
   });
 
   const minimapDragRef = useRef(false);
+  const toolRef = useRef<ViewerTool>(tool);
+  toolRef.current = tool;
 
   useEffect(() => {
-    setVb({
+    const el = containerRef.current;
+    if (!el) return;
+    const updateSize = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setViewportPx((prev) =>
+          Math.abs(prev.w - rect.width) > 4 || Math.abs(prev.h - rect.height) > 4
+            ? { w: rect.width, h: rect.height }
+            : prev
+        );
+      }
+    };
+    updateSize();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Direct DOM camera update — zero React re-renders during drag/wheel frames
+  const applyCameraToDom = useCallback(
+    (next: ViewBoxRect) => {
+      liveVbRef.current = next;
+      const svgEl = svgRef.current;
+      if (svgEl) {
+        svgEl.setAttribute('viewBox', `${next.x} ${next.y} ${next.w} ${next.h}`);
+      }
+      const gridRect = gridRectRef.current;
+      if (gridRect) {
+        gridRect.setAttribute('x', String(next.x - next.w));
+        gridRect.setAttribute('y', String(next.y - next.h));
+        gridRect.setAttribute('width', String(next.w * 3));
+        gridRect.setAttribute('height', String(next.h * 3));
+      }
+      const mmRect = minimapRectRef.current;
+      if (mmRect) {
+        mmRect.setAttribute('x', String(next.x));
+        mmRect.setAttribute('y', String(next.y));
+        mmRect.setAttribute('width', String(next.w));
+        mmRect.setAttribute('height', String(next.h));
+      }
+      if (zoomReadoutRef.current) {
+        const z = Number((plan.viewBox.width / Math.max(1e-6, next.w)).toFixed(2));
+        zoomReadoutRef.current.textContent = `Zoom ${z}×`;
+      }
+    },
+    [plan.viewBox.width]
+  );
+
+  const commitViewport = useCallback(
+    (next: ViewBoxRect) => {
+      if (wheelCommitTimerRef.current !== null) {
+        window.clearTimeout(wheelCommitTimerRef.current);
+        wheelCommitTimerRef.current = null;
+      }
+      overscanRef.current = expandViewBox(next, OVERSCAN_RATIO);
+      committedZoomWRef.current = next.w;
+      applyCameraToDom(next);
+      setCulledVb(next);
+    },
+    [applyCameraToDom]
+  );
+
+  const scheduleCameraFrame = useCallback(
+    (next: ViewBoxRect, allowHysteresisRecommit: boolean) => {
+      liveVbRef.current = next;
+      if (rafIdRef.current === null) {
+        rafIdRef.current = window.requestAnimationFrame(() => {
+          rafIdRef.current = null;
+          const current = liveVbRef.current;
+          applyCameraToDom(current);
+
+          if (allowHysteresisRecommit) {
+            const insideOverscan = rectContains(overscanRef.current, viewBoxToBounds(current));
+            const zoomDelta =
+              Math.abs(current.w - committedZoomWRef.current) /
+              Math.max(1e-6, committedZoomWRef.current);
+            if (!insideOverscan || zoomDelta > ZOOM_RECOMMIT_RATIO) {
+              overscanRef.current = expandViewBox(current, OVERSCAN_RATIO);
+              committedZoomWRef.current = current.w;
+              setCulledVb(current);
+            }
+          }
+        });
+      }
+    },
+    [applyCameraToDom]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+      }
+      if (wheelCommitTimerRef.current !== null) {
+        window.clearTimeout(wheelCommitTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const next: ViewBoxRect = {
       x: plan.viewBox.minX,
       y: plan.viewBox.minY,
       w: plan.viewBox.width,
       h: plan.viewBox.height,
-    });
+    };
+    commitViewport(next);
     setHiddenLegendKeys(new Set());
-  }, [plan.document.id, plan.viewBox.minX, plan.viewBox.minY, plan.viewBox.width, plan.viewBox.height]);
+  }, [
+    plan.document.id,
+    plan.viewBox.minX,
+    plan.viewBox.minY,
+    plan.viewBox.width,
+    plan.viewBox.height,
+    commitViewport,
+  ]);
 
   useEffect(() => {
     setHiddenLegendKeys(new Set());
@@ -158,13 +666,13 @@ export function SvgPlanViewer({
     const aspect = plan.viewBox.width / Math.max(1, plan.viewBox.height);
     const finalW = Math.max(w, h * aspect);
     const finalH = finalW / aspect;
-    setVb({
+    commitViewport({
       x: z.centroid.x - finalW / 2,
       y: -z.centroid.y - finalH / 2,
       w: finalW,
       h: finalH,
     });
-  }, [focusZoneTrigger, plan.zones, plan.viewBox.width, plan.viewBox.height]);
+  }, [focusZoneTrigger, plan.zones, plan.viewBox.width, plan.viewBox.height, commitViewport]);
 
   // Zoom smoothly to lot / selection bounding box
   useEffect(() => {
@@ -182,25 +690,25 @@ export function SvgPlanViewer({
     const finalH = finalW / aspect;
     const cx = (minX + maxX) / 2;
     const cy = (minY + maxY) / 2;
-    setVb({
+    commitViewport({
       x: cx - finalW / 2,
       y: -cy - finalH / 2,
       w: finalW,
       h: finalH,
     });
-  }, [focusBoundsTrigger, plan.viewBox.width, plan.viewBox.height]);
+  }, [focusBoundsTrigger, plan.viewBox.width, plan.viewBox.height, commitViewport]);
 
   const fitToPlan = useCallback(() => {
-    setVb({
+    commitViewport({
       x: plan.viewBox.minX,
       y: plan.viewBox.minY,
       w: plan.viewBox.width,
       h: plan.viewBox.height,
     });
-  }, [plan.viewBox]);
+  }, [plan.viewBox, commitViewport]);
 
   const zoomAtFactor = useCallback(
-    (factor: number, clientX?: number, clientY?: number) => {
+    (factor: number, clientX?: number, clientY?: number, immediate = false) => {
       const svgEl = svgRef.current;
       if (!svgEl) return;
       const rect = svgEl.getBoundingClientRect();
@@ -209,29 +717,42 @@ export function SvgPlanViewer({
       const relX = clientX !== undefined ? (clientX - rect.left) / rect.width : 0.5;
       const relY = clientY !== undefined ? (clientY - rect.top) / rect.height : 0.5;
 
-      setVb((prev) => {
-        const scale = Math.min(rect.width / prev.w, rect.height / prev.h);
-        const renderedW = rect.width / scale;
-        const renderedH = rect.height / scale;
-        const offsetX = prev.x - (renderedW - prev.w) / 2;
-        const offsetY = prev.y - (renderedH - prev.h) / 2;
+      const prev = liveVbRef.current;
+      const scale = Math.min(rect.width / prev.w, rect.height / prev.h);
+      const renderedW = rect.width / scale;
+      const renderedH = rect.height / scale;
+      const offsetX = prev.x - (renderedW - prev.w) / 2;
+      const offsetY = prev.y - (renderedH - prev.h) / 2;
 
-        const focusX = offsetX + relX * renderedW;
-        const focusY = offsetY + relY * renderedH;
+      const focusX = offsetX + relX * renderedW;
+      const focusY = offsetY + relY * renderedH;
 
-        const nextW = Math.min(plan.viewBox.width * 8, Math.max(4, prev.w * factor));
-        const ratio = nextW / prev.w;
-        const nextH = prev.h * ratio;
+      const nextW = Math.min(plan.viewBox.width * 8, Math.max(4, prev.w * factor));
+      const ratio = nextW / prev.w;
+      const nextH = prev.h * ratio;
 
-        return {
-          x: focusX - (focusX - prev.x) * ratio,
-          y: focusY - (focusY - prev.y) * ratio,
-          w: nextW,
-          h: nextH,
-        };
-      });
+      const next: ViewBoxRect = {
+        x: focusX - (focusX - prev.x) * ratio,
+        y: focusY - (focusY - prev.y) * ratio,
+        w: nextW,
+        h: nextH,
+      };
+
+      if (immediate) {
+        commitViewport(next);
+        return;
+      }
+
+      scheduleCameraFrame(next, true);
+      if (wheelCommitTimerRef.current !== null) {
+        window.clearTimeout(wheelCommitTimerRef.current);
+      }
+      wheelCommitTimerRef.current = window.setTimeout(() => {
+        wheelCommitTimerRef.current = null;
+        commitViewport(liveVbRef.current);
+      }, WHEEL_COMMIT_DELAY_MS);
     },
-    [plan.viewBox.width]
+    [plan.viewBox.width, scheduleCameraFrame, commitViewport]
   );
 
   const clientToWcs = (clientX: number, clientY: number): Point2D | null => {
@@ -239,11 +760,12 @@ export function SvgPlanViewer({
     if (!svgEl) return null;
     const rect = svgEl.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return null;
-    const scale = Math.min(rect.width / vb.w, rect.height / vb.h);
+    const cur = liveVbRef.current;
+    const scale = Math.min(rect.width / cur.w, rect.height / cur.h);
     const renderedW = rect.width / scale;
     const renderedH = rect.height / scale;
-    const offsetX = vb.x - (renderedW - vb.w) / 2;
-    const offsetY = vb.y - (renderedH - vb.h) / 2;
+    const offsetX = cur.x - (renderedW - cur.w) / 2;
+    const offsetY = cur.y - (renderedH - cur.h) / 2;
     const svgX = offsetX + ((clientX - rect.left) / rect.width) * renderedW;
     const svgY = offsetY + ((clientY - rect.top) / rect.height) * renderedH;
     return { x: svgX, y: -svgY };
@@ -253,7 +775,7 @@ export function SvgPlanViewer({
     (e: React.WheelEvent<SVGSVGElement>) => {
       e.preventDefault();
       const factor = e.deltaY < 0 ? 0.86 : 1.16;
-      zoomAtFactor(factor, e.clientX, e.clientY);
+      zoomAtFactor(factor, e.clientX, e.clientY, false);
     },
     [zoomAtFactor]
   );
@@ -270,6 +792,187 @@ export function SvgPlanViewer({
       return !hiddenLegendKeys.has(style.key);
     });
   }, [visibleZones, hiddenLegendKeys, prefs, plan, darkMode]);
+
+  // Precomputed O(1) style & entity lookup caches
+  const zoneStyles = useMemo(() => {
+    const map = new Map<string, ZoneStyleEntry>();
+    for (let i = 0; i < displayedZones.length; i++) {
+      const z = displayedZones[i];
+      const st = resolveZoneVisualStyle(z, prefs.symbologyMode, plan, prefs, darkMode);
+      map.set(z.uuid, { key: st.key, fillHex: st.fillHex, strokeHex: st.strokeHex });
+    }
+    return map;
+  }, [displayedZones, prefs, plan, darkMode]);
+
+  const zoneById = useMemo(() => {
+    const map = new Map<string, ZoneEntity>();
+    for (let i = 0; i < displayedZones.length; i++) {
+      const z = displayedZones[i];
+      map.set(z.uuid, z);
+    }
+    return map;
+  }, [displayedZones]);
+
+  // STR-packed R-tree spatial index for extracted zones (SVG coordinates)
+  const zoneSpatialIndex: SpatialIndex<ZoneEntity> = useMemo(() => {
+    const items: SpatialItem<ZoneEntity>[] = new Array(displayedZones.length);
+    for (let i = 0; i < displayedZones.length; i++) {
+      const z = displayedZones[i];
+      const b = zoneBoundsToSvg(z.boundingBox);
+      items[i] = { ...b, value: z };
+    }
+    return buildSpatialIndex(items, 16);
+  }, [displayedZones]);
+
+  // Filter visible background entities once per layer change, then index via STR R-tree
+  const visibleBackgrounds = useMemo(
+    () => plan.backgroundEntities.filter((b) => !hiddenLayers.has(b.layer)),
+    [plan.backgroundEntities, hiddenLayers]
+  );
+
+  // Cache parsed SVG path bounds across layer toggles for the active document
+  const bgBoundsCache = useMemo(() => {
+    const map = new Map<string, SpatialBounds | null>();
+    for (let i = 0; i < plan.backgroundEntities.length; i++) {
+      const bg = plan.backgroundEntities[i];
+      map.set(bg.id, computeSvgPathBounds(bg.d, bg.labelPosition, 18));
+    }
+    return map;
+  }, [plan.backgroundEntities]);
+
+  const backgroundSpatialIndex: SpatialIndex<BackgroundEntity> = useMemo(() => {
+    const items: SpatialItem<BackgroundEntity>[] = [];
+    for (let i = 0; i < visibleBackgrounds.length; i++) {
+      const bg = visibleBackgrounds[i];
+      const b = bgBoundsCache.get(bg.id);
+      if (!b) continue;
+      items.push({ ...b, value: bg });
+    }
+    return buildSpatialIndex(items, 16);
+  }, [visibleBackgrounds, bgBoundsCache]);
+
+  // Active screen pixel scale based on committed virtualization viewport
+  const pxPerUnit = useMemo(() => {
+    const sx = viewportPx.w / Math.max(1e-6, culledVb.w);
+    const sy = viewportPx.h / Math.max(1e-6, culledVb.h);
+    return Math.min(sx, sy);
+  }, [viewportPx.w, viewportPx.h, culledVb.w, culledVb.h]);
+
+  // Query overscan viewport once per committed `culledVb` change
+  const queryRect = useMemo(() => expandViewBox(culledVb, OVERSCAN_RATIO), [culledVb]);
+
+  const virtualizedBackgrounds = useMemo(() => {
+    if (backgroundSpatialIndex.size === 0) return [];
+    const minBgSpan = backgroundSpatialIndex.size > 300 ? 1.2 / Math.max(1e-6, pxPerUnit) : 0;
+    return backgroundSpatialIndex.query(
+      queryRect.minX,
+      queryRect.minY,
+      queryRect.maxX,
+      queryRect.maxY,
+      minBgSpan
+    );
+  }, [backgroundSpatialIndex, queryRect, pxPerUnit]);
+
+  const virtualizedZones = useMemo(() => {
+    if (zoneSpatialIndex.size === 0) return [];
+    const largeScene = zoneSpatialIndex.size > 1200;
+    const minZoneSpan = largeScene ? 0.7 / Math.max(1e-6, pxPerUnit) : 0;
+    const hits = zoneSpatialIndex.query(
+      queryRect.minX,
+      queryRect.minY,
+      queryRect.maxX,
+      queryRect.maxY,
+      minZoneSpan
+    );
+
+    if (minZoneSpan <= 0) return hits;
+
+    // Always retain selected, hovered, or delta-highlighted zones regardless of sub-pixel size
+    const present = new Set<string>();
+    for (let i = 0; i < hits.length; i++) present.add(hits[i].uuid);
+    const ensureZone = (uuid: string) => {
+      if (present.has(uuid)) return;
+      const z = zoneById.get(uuid);
+      if (!z) return;
+      const b = zoneBoundsToSvg(z.boundingBox);
+      if (
+        b.maxX >= queryRect.minX &&
+        b.minX <= queryRect.maxX &&
+        b.maxY >= queryRect.minY &&
+        b.minY <= queryRect.maxY
+      ) {
+        hits.push(z);
+        present.add(uuid);
+      }
+    };
+
+    selectedIds.forEach(ensureZone);
+    if (hoveredId) ensureZone(hoveredId);
+    if (deltaHighlights) {
+      for (const uuid of Object.keys(deltaHighlights)) ensureZone(uuid);
+    }
+    return hits;
+  }, [zoneSpatialIndex, queryRect, pxPerUnit, selectedIds, hoveredId, deltaHighlights, zoneById]);
+
+  // Smart LOD label culling: only render text labels for zones legible on screen (capped for 60fps)
+  const labelVisibleIds = useMemo(() => {
+    const out = new Set<string>();
+    if (!showLabels) return out;
+
+    const candidates: Array<{ uuid: string; screenArea: number }> = [];
+    for (let i = 0; i < virtualizedZones.length; i++) {
+      const z = virtualizedZones[i];
+      if (
+        selectedIds.has(z.uuid) ||
+        hoveredId === z.uuid ||
+        (showDeltaOverlay && deltaHighlights?.[z.uuid])
+      ) {
+        out.add(z.uuid);
+        continue;
+      }
+      const wPx = Math.abs(z.boundingBox.maxX - z.boundingBox.minX) * pxPerUnit;
+      const hPx = Math.abs(z.boundingBox.maxY - z.boundingBox.minY) * pxPerUnit;
+      if (wPx >= 28 && hPx >= 14) {
+        candidates.push({ uuid: z.uuid, screenArea: wPx * hPx });
+      }
+    }
+
+    if (out.size + candidates.length <= MAX_SIMULTANEOUS_LABELS) {
+      for (let i = 0; i < candidates.length; i++) out.add(candidates[i].uuid);
+      return out;
+    }
+
+    candidates.sort((a, b) => b.screenArea - a.screenArea);
+    const remaining = Math.max(0, MAX_SIMULTANEOUS_LABELS - out.size);
+    for (let i = 0; i < remaining; i++) out.add(candidates[i].uuid);
+    return out;
+  }, [
+    showLabels,
+    virtualizedZones,
+    selectedIds,
+    hoveredId,
+    showDeltaOverlay,
+    deltaHighlights,
+    pxPerUnit,
+  ]);
+
+  const updateTooltipDom = useCallback((px: number, py: number) => {
+    const el = tooltipRef.current;
+    if (!el) return;
+    const maxW = containerRef.current?.clientWidth ?? 800;
+    el.style.left = `${Math.min(px + 14, maxW - 280)}px`;
+    el.style.top = `${Math.max(12, py - 12)}px`;
+  }, []);
+
+  const handleZoneClick = useCallback(
+    (uuid: string, e: React.MouseEvent<SVGPathElement>) => {
+      if (toolRef.current !== 'pan') return;
+      e.stopPropagation();
+      if (dragRef.current.moved) return;
+      onSelectZone(uuid, e.shiftKey || e.metaKey || e.ctrlKey);
+    },
+    [onSelectZone]
+  );
 
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
     if (e.button !== 0 && e.button !== 1) return;
@@ -294,12 +997,15 @@ export function SvgPlanViewer({
       return;
     }
     e.currentTarget.setPointerCapture(e.pointerId);
+    if (tooltipRef.current) {
+      tooltipRef.current.style.visibility = 'hidden';
+    }
     dragRef.current = {
       dragging: true,
       moved: false,
       startX: e.clientX,
       startY: e.clientY,
-      startVb: vb,
+      startVb: liveVbRef.current,
     };
   };
 
@@ -310,8 +1016,18 @@ export function SvgPlanViewer({
 
     const wcs = clientToWcs(e.clientX, e.clientY);
     if (wcs) {
-      setCursorWcs(wcs);
-      setTooltipPos({ x: e.clientX - rect.left, y: e.clientY - rect.top });
+      const px = e.clientX - rect.left;
+      const py = e.clientY - rect.top;
+      lastCursorPxRef.current = { x: px, y: py };
+
+      if (coordReadoutRef.current && coordSepRef.current) {
+        coordSepRef.current.style.display = 'inline';
+        coordReadoutRef.current.style.display = 'inline';
+        coordReadoutRef.current.textContent = `X ${wcs.x.toFixed(2)} · Y ${wcs.y.toFixed(2)}`;
+      }
+      if (!dragRef.current.dragging) {
+        updateTooltipDom(px, py);
+      }
       if (tool === 'select' && marqueeStart) {
         setMarqueeEnd(wcs);
         return;
@@ -331,11 +1047,12 @@ export function SvgPlanViewer({
     );
     if (scale <= 0) return;
 
-    setVb({
+    const next: ViewBoxRect = {
       ...dragRef.current.startVb,
       x: dragRef.current.startVb.x - dxPx / scale,
       y: dragRef.current.startVb.y - dyPx / scale,
-    });
+    };
+    scheduleCameraFrame(next, true);
   };
 
   const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -351,7 +1068,9 @@ export function SvgPlanViewer({
       const maxY = Math.max(marqueeStart.y, marqueeEnd.y);
       const isBox = Math.abs(maxX - minX) > 0.3 || Math.abs(maxY - minY) > 0.3;
       if (isBox) {
-        const matched = displayedZones
+        // Spatial R-tree query in SVG space (O(log N + K))
+        const candidates = zoneSpatialIndex.query(minX, -maxY, maxX, -minY);
+        const matched = candidates
           .filter((z) => {
             const b = z.boundingBox;
             const intersects = b.maxX >= minX && b.minX <= maxX && b.maxY >= minY && b.minY <= maxY;
@@ -381,26 +1100,43 @@ export function SvgPlanViewer({
         // ignore
       }
       dragRef.current.dragging = false;
+      if (tooltipRef.current) {
+        tooltipRef.current.style.visibility = 'visible';
+      }
+      commitViewport(liveVbRef.current);
     }
   };
 
   const panFromMinimap = useCallback(
-    (clientX: number, clientY: number) => {
+    (clientX: number, clientY: number, commitNow = false) => {
       const mmEl = minimapRef.current;
       if (!mmEl) return;
       const rect = mmEl.getBoundingClientRect();
       if (rect.width === 0 || rect.height === 0) return;
       const relX = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
       const relY = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
-      const targetSvgX = plan.viewBox.minX + relX * plan.viewBox.width;
-      const targetSvgY = plan.viewBox.minY + relY * plan.viewBox.height;
-      setVb((prev) => ({
+      const vbW = plan.viewBox.width;
+      const vbH = plan.viewBox.height;
+      const scale = Math.min(rect.width / Math.max(1e-6, vbW), rect.height / Math.max(1e-6, vbH));
+      const renderedW = rect.width / scale;
+      const renderedH = rect.height / scale;
+      const offsetX = plan.viewBox.minX - (renderedW - vbW) / 2;
+      const offsetY = plan.viewBox.minY - (renderedH - vbH) / 2;
+      const targetSvgX = offsetX + relX * renderedW;
+      const targetSvgY = offsetY + relY * renderedH;
+      const prev = liveVbRef.current;
+      const next: ViewBoxRect = {
         ...prev,
         x: targetSvgX - prev.w / 2,
         y: targetSvgY - prev.h / 2,
-      }));
+      };
+      if (commitNow) {
+        commitViewport(next);
+      } else {
+        scheduleCameraFrame(next, true);
+      }
     },
-    [plan.viewBox]
+    [plan.viewBox, scheduleCameraFrame, commitViewport]
   );
 
   const toggleFullscreen = () => {
@@ -412,18 +1148,20 @@ export function SvgPlanViewer({
     }
   };
 
-  const zoomRatio = Number((plan.viewBox.width / vb.w).toFixed(2));
-  const hoveredZone = hoveredId ? displayedZones.find((z) => z.uuid === hoveredId) ?? null : null;
+  const hoveredZone = hoveredId ? zoneById.get(hoveredId) ?? null : null;
 
-  const visibleBackgrounds = plan.backgroundEntities.filter(
-    (b) => !hiddenLayers.has(b.layer)
-  );
+  useEffect(() => {
+    if (hoveredZone && lastCursorPxRef.current && !dragRef.current.dragging) {
+      updateTooltipDom(lastCursorPxRef.current.x, lastCursorPxRef.current.y);
+    }
+  }, [hoveredZone, updateTooltipDom]);
 
-  const rawStep = vb.w / 10;
+  const zoomRatio = Number((plan.viewBox.width / Math.max(1e-6, culledVb.w)).toFixed(2));
+  const rawStep = culledVb.w / 10;
   const pow10 = Math.pow(10, Math.floor(Math.log10(Math.max(0.1, rawStep))));
   const gridStep = rawStep / pow10 > 5 ? pow10 * 5 : rawStep / pow10 > 2 ? pow10 * 2 : pow10;
   const scaleBarUnits = gridStep;
-  const strokeScale = Math.max(0.18, vb.w * 0.0022);
+  const strokeScale = Math.max(0.18, culledVb.w * 0.0022);
   const unitLabel = plan.zones[0]?.measurementUnit ?? 'm';
 
   const rulerDist =
@@ -455,6 +1193,8 @@ export function SvgPlanViewer({
           h: Math.abs(marqueeEnd.y - marqueeStart.y),
         }
       : null;
+
+  const disableZoneTransitions = virtualizedZones.length > 250;
 
   return (
     <div
@@ -517,7 +1257,7 @@ export function SvgPlanViewer({
       <div className="absolute top-3 right-3 z-10 flex items-center gap-1 p-1 rounded-md bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-800">
         <button
           type="button"
-          onClick={() => zoomAtFactor(0.8)}
+          onClick={() => zoomAtFactor(0.8, undefined, undefined, true)}
           title="Zoom +"
           className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 cursor-pointer"
         >
@@ -525,7 +1265,7 @@ export function SvgPlanViewer({
         </button>
         <button
           type="button"
-          onClick={() => zoomAtFactor(1.25)}
+          onClick={() => zoomAtFactor(1.25, undefined, undefined, true)}
           title="Zoom -"
           className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 cursor-pointer"
         >
@@ -651,10 +1391,10 @@ export function SvgPlanViewer({
         </button>
       </div>
 
-      {/* Interactive Native Vector SVG Canvas */}
+      {/* Interactive Native Vector SVG Canvas (Virtualized via STR R-tree) */}
       <svg
         ref={svgRef}
-        viewBox={`${vb.x} ${vb.y} ${vb.w} ${vb.h}`}
+        viewBox={`${culledVb.x} ${culledVb.y} ${culledVb.w} ${culledVb.h}`}
         className={`w-full h-full touch-none ${
           tool === 'measure' || tool === 'select'
             ? 'cursor-crosshair'
@@ -666,7 +1406,9 @@ export function SvgPlanViewer({
         onPointerUp={handlePointerUp}
         onPointerLeave={() => {
           onHoverZone(null);
-          setCursorWcs(null);
+          lastCursorPxRef.current = null;
+          if (coordSepRef.current) coordSepRef.current.style.display = 'none';
+          if (coordReadoutRef.current) coordReadoutRef.current.style.display = 'none';
         }}
         onClick={(e) => {
           if (tool === 'pan' && !dragRef.current.moved && e.target === svgRef.current) {
@@ -694,191 +1436,41 @@ export function SvgPlanViewer({
 
         {showGrid && (
           <rect
-            x={vb.x - vb.w}
-            y={vb.y - vb.h}
-            width={vb.w * 3}
-            height={vb.h * 3}
+            ref={gridRectRef}
+            x={culledVb.x - culledVb.w}
+            y={culledVb.y - culledVb.h}
+            width={culledVb.w * 3}
+            height={culledVb.h * 3}
             fill="url(#cad-grid-pattern)"
             pointerEvents="none"
           />
         )}
 
-        {/* Background & Reference CAD Layers */}
-        <g opacity={backgroundOpacity} pointerEvents="none">
-          {visibleBackgrounds.map((bg: BackgroundEntity) => (
-            <g key={bg.id}>
-              {bg.d && (
-                <path
-                  d={bg.d}
-                  fill={bg.fill ?? 'none'}
-                  stroke={darkMode && bg.stroke === '#0F172A' ? '#CBD5E1' : bg.stroke}
-                  strokeWidth={Math.max(bg.strokeWidth, strokeScale * 0.65)}
-                  strokeDasharray={bg.dashArray}
-                  opacity={bg.opacity ?? 1}
-                />
-              )}
-              {bg.label && bg.labelPosition && bg.labelVariant === 'callout' && (
-                <g transform={`translate(${bg.labelPosition.x}, ${-bg.labelPosition.y})`}>
-                  <circle
-                    r={Math.max(3.2, strokeScale * 6)}
-                    fill={bg.labelColor ?? '#64748B'}
-                    stroke="#FFFFFF"
-                    strokeWidth={strokeScale * 0.8}
-                  />
-                  <text
-                    textAnchor="middle"
-                    dominantBaseline="central"
-                    fill="#FFFFFF"
-                    fontSize={Math.max(2.6, strokeScale * 4.8)}
-                    fontWeight="700"
-                    fontFamily="var(--font-sans)"
-                  >
-                    {bg.label}
-                  </text>
-                </g>
-              )}
-              {bg.label &&
-                bg.labelPosition &&
-                (bg.labelVariant === 'badge-left' || bg.labelVariant === 'badge-right') && (
-                  <g transform={`translate(${bg.labelPosition.x}, ${-bg.labelPosition.y})`}>
-                    <rect
-                      x={-16}
-                      y={-2.8}
-                      width={32}
-                      height={5.6}
-                      rx={1.2}
-                      fill={bg.labelColor ?? '#0284C7'}
-                    />
-                    <text
-                      textAnchor="middle"
-                      dominantBaseline="central"
-                      fill="#FFFFFF"
-                      fontSize={2.3}
-                      fontWeight="600"
-                      fontFamily="var(--font-mono)"
-                    >
-                      {bg.label}
-                    </text>
-                  </g>
-                )}
-            </g>
-          ))}
-        </g>
+        {/* Background & Reference CAD Layers (Spatially culled + Memoized) */}
+        <VirtualizedBackgroundLayer
+          entities={virtualizedBackgrounds}
+          backgroundOpacity={backgroundOpacity}
+          darkMode={darkMode}
+          strokeScale={strokeScale}
+        />
 
-        {/* Extracted Engineering Zones */}
-        <g>
-          {displayedZones.map((zone) => {
-            const isSelected = selectedIds.has(zone.uuid);
-            const isHovered = hoveredId === zone.uuid;
-            const deltaKind = showDeltaOverlay ? deltaHighlights?.[zone.uuid] : undefined;
-            const style = resolveZoneVisualStyle(zone, prefs.symbologyMode, plan, prefs, darkMode);
-            const hasAnomaly =
-              zone.validationStatus === 'ANOMALY' ||
-              (zone.anomalies?.some((a) => !a.resolved && a.severity === 'critical') ?? false);
-            const strokeHex = isSelected
-              ? '#0284C7'
-              : deltaKind === 'added'
-                ? '#10B981'
-                : deltaKind === 'updated'
-                  ? '#F59E0B'
-                  : isHovered
-                    ? '#0EA5E9'
-                    : hasAnomaly
-                      ? '#DC2626'
-                      : style.strokeHex;
-
-            return (
-              <g key={zone.uuid}>
-                <path
-                  id={`zone-${zone.uuid}`}
-                  data-handle={zone.handle}
-                  data-layer={zone.layer}
-                  data-code={zone.code}
-                  d={zone.geometry.d}
-                  fillRule={zone.geometry.fillRule}
-                  fill={style.fillHex}
-                  fillOpacity={isSelected ? 0.85 : isHovered ? 0.78 : deltaKind ? 0.82 : 0.65}
-                  stroke={strokeHex}
-                  strokeDasharray={
-                    hasAnomaly && !isSelected && !deltaKind
-                      ? `${strokeScale * 2} ${strokeScale}`
-                      : deltaKind === 'added'
-                        ? `${strokeScale * 2.5} ${strokeScale * 1.1}`
-                        : undefined
-                  }
-                  strokeWidth={
-                    isSelected
-                      ? strokeScale * 2.3
-                      : deltaKind
-                        ? strokeScale * 2.4
-                        : isHovered
-                          ? strokeScale * 1.6
-                          : hasAnomaly
-                            ? strokeScale * 1.25
-                            : strokeScale * 0.7
-                  }
-                  className="transition-opacity duration-150 cursor-pointer"
-                  onMouseEnter={() => onHoverZone(zone.uuid)}
-                  onMouseLeave={() => onHoverZone(null)}
-                  onClick={(e) => {
-                    if (tool !== 'pan') return;
-                    e.stopPropagation();
-                    if (dragRef.current.moved) return;
-                    onSelectZone(zone.uuid, e.shiftKey || e.metaKey || e.ctrlKey);
-                  }}
-                />
-                {deltaKind && (
-                  <circle
-                    cx={zone.centroid.x}
-                    cy={-zone.centroid.y}
-                    r={strokeScale * 4.5}
-                    fill="none"
-                    stroke={deltaKind === 'added' ? '#10B981' : '#F59E0B'}
-                    strokeWidth={strokeScale * 0.9}
-                    pointerEvents="none"
-                    className="animate-ping"
-                    style={{ transformOrigin: `${zone.centroid.x}px ${-zone.centroid.y}px` }}
-                  />
-                )}
-                {showLabels && (
-                  <g pointerEvents="none">
-                    <text
-                      x={zone.centroid.x}
-                      y={-zone.centroid.y - (showAreaLabels ? strokeScale * 2.1 : 0)}
-                      textAnchor="middle"
-                      dominantBaseline="central"
-                      fill={darkMode ? '#F8FAFC' : '#0F172A'}
-                      stroke={darkMode ? 'rgba(15,23,42,0.75)' : 'rgba(255,255,255,0.85)'}
-                      strokeWidth={strokeScale * 0.9}
-                      paintOrder="stroke"
-                      fontSize={Math.min(3.2, Math.max(1.3, strokeScale * 3.8))}
-                      fontWeight="600"
-                      fontFamily="var(--font-mono)"
-                    >
-                      {zone.code}
-                    </text>
-                    {showAreaLabels && (
-                      <text
-                        x={zone.centroid.x}
-                        y={-zone.centroid.y + strokeScale * 2.6}
-                        textAnchor="middle"
-                        dominantBaseline="central"
-                        fill={darkMode ? '#CBD5E1' : '#334155'}
-                        stroke={darkMode ? 'rgba(15,23,42,0.75)' : 'rgba(255,255,255,0.85)'}
-                        strokeWidth={strokeScale * 0.7}
-                        paintOrder="stroke"
-                        fontSize={Math.min(2.4, Math.max(1.0, strokeScale * 2.8))}
-                        fontFamily="var(--font-mono)"
-                      >
-                        {zone.area.toFixed(1)} m²
-                      </text>
-                    )}
-                  </g>
-                )}
-              </g>
-            );
-          })}
-        </g>
+        {/* Extracted Engineering Zones (Spatially culled + LOD labels + Memoized) */}
+        <VirtualizedZoneLayer
+          zones={virtualizedZones}
+          zoneStyles={zoneStyles}
+          selectedIds={selectedIds}
+          hoveredId={hoveredId}
+          deltaHighlights={deltaHighlights}
+          showDeltaOverlay={showDeltaOverlay}
+          showLabels={showLabels}
+          showAreaLabels={showAreaLabels}
+          labelVisibleIds={labelVisibleIds}
+          darkMode={darkMode}
+          strokeScale={strokeScale}
+          disableTransitions={disableZoneTransitions}
+          onHoverZone={onHoverZone}
+          onZoneClick={handleZoneClick}
+        />
 
         {/* Marquee Multi-Select Box */}
         {marqueeRect && (
@@ -1021,13 +1613,18 @@ export function SvgPlanViewer({
         </div>
       )}
 
-      {/* Hover Inspector Tooltip */}
-      {hoveredZone && tooltipPos && !dragRef.current.dragging && !marqueeRect && (
+      {/* Hover Inspector Tooltip (positioned directly via ref to avoid React re-renders) */}
+      {hoveredZone && !marqueeRect && (
         <div
+          ref={tooltipRef}
           className="pointer-events-none absolute z-20 px-3 py-2 rounded-md bg-slate-900/95 text-white border border-slate-700 text-xs shadow-sm max-w-[270px]"
           style={{
-            left: Math.min(tooltipPos.x + 14, (containerRef.current?.clientWidth ?? 800) - 280),
-            top: Math.max(12, tooltipPos.y - 12),
+            left: Math.min(
+              (lastCursorPxRef.current?.x ?? 0) + 14,
+              (containerRef.current?.clientWidth ?? 800) - 280
+            ),
+            top: Math.max(12, (lastCursorPxRef.current?.y ?? 24) - 12),
+            visibility: dragRef.current.dragging ? 'hidden' : 'visible',
           }}
         >
           <div className="flex items-center justify-between gap-3">
@@ -1050,22 +1647,22 @@ export function SvgPlanViewer({
 
       {/* Bottom-Left CAD Scale Bar & WCS Coordinates */}
       <div className="absolute bottom-3 left-3 z-10 flex items-center gap-3 px-3 py-1.5 rounded-md bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-800 text-xs font-mono text-slate-600 dark:text-slate-300 tabular-nums">
-        <span>Zoom {zoomRatio}×</span>
+        <span ref={zoomReadoutRef}>Zoom {zoomRatio}×</span>
         <span className="text-slate-300 dark:text-slate-700">|</span>
         <span>
           Grid {scaleBarUnits} {unitLabel}
         </span>
-        {cursorWcs && (
-          <>
-            <span className="text-slate-300 dark:text-slate-700">|</span>
-            <span>
-              X {cursorWcs.x.toFixed(2)} · Y {cursorWcs.y.toFixed(2)}
-            </span>
-          </>
-        )}
+        <span
+          ref={coordSepRef}
+          className="text-slate-300 dark:text-slate-700"
+          style={{ display: 'none' }}
+        >
+          |
+        </span>
+        <span ref={coordReadoutRef} style={{ display: 'none' }} />
       </div>
 
-      {/* Interactive Minimap (Bottom-Left above scale bar) */}
+      {/* Interactive HiDPI Canvas Minimap + Live 60fps SVG Viewport Rect */}
       {showMinimap && (
         <div className="absolute bottom-14 left-3 z-10 rounded-md overflow-hidden bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-800 shadow-sm w-[184px]">
           <div className="flex items-center justify-between px-2 py-1 border-b border-slate-200 dark:border-slate-800 text-[10px] font-mono text-slate-500 dark:text-slate-400">
@@ -1079,66 +1676,54 @@ export function SvgPlanViewer({
               1:1
             </button>
           </div>
-          <svg
-            ref={minimapRef}
-            viewBox={`${plan.viewBox.minX} ${plan.viewBox.minY} ${plan.viewBox.width} ${plan.viewBox.height}`}
-            className="w-full h-[108px] block cursor-crosshair bg-slate-100/70 dark:bg-slate-950/80"
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              minimapDragRef.current = true;
-              e.currentTarget.setPointerCapture(e.pointerId);
-              panFromMinimap(e.clientX, e.clientY);
-            }}
-            onPointerMove={(e) => {
-              if (!minimapDragRef.current) return;
-              panFromMinimap(e.clientX, e.clientY);
-            }}
-            onPointerUp={(e) => {
-              if (minimapDragRef.current) {
-                minimapDragRef.current = false;
-                try {
-                  e.currentTarget.releasePointerCapture(e.pointerId);
-                } catch {
-                  // ignore
-                }
-              }
-            }}
-          >
-            {displayedZones.map((z) => {
-              const isSel = selectedIds.has(z.uuid);
-              const dKind = showDeltaOverlay ? deltaHighlights?.[z.uuid] : undefined;
-              return (
-                <path
-                  key={z.uuid}
-                  d={z.geometry.d}
-                  fillRule={z.geometry.fillRule}
-                  fill={
-                    isSel
-                      ? '#0284C7'
-                      : dKind === 'added'
-                        ? '#10B981'
-                        : dKind === 'updated'
-                          ? '#F59E0B'
-                          : darkMode
-                            ? '#475569'
-                            : '#94A3B8'
-                  }
-                  fillOpacity={isSel || dKind ? 0.9 : 0.6}
-                  stroke="none"
-                />
-              );
-            })}
-            <rect
-              x={vb.x}
-              y={vb.y}
-              width={vb.w}
-              height={vb.h}
-              fill="rgba(2, 132, 199, 0.14)"
-              stroke="#0284C7"
-              strokeWidth={Math.max(plan.viewBox.width * 0.012, 0.5)}
-              pointerEvents="none"
+          <div className="relative w-full h-[108px] bg-slate-100/70 dark:bg-slate-950/80">
+            <MinimapCanvasLayer
+              zones={displayedZones}
+              viewBox={plan.viewBox}
+              selectedIds={selectedIds}
+              deltaHighlights={deltaHighlights}
+              showDeltaOverlay={showDeltaOverlay}
+              darkMode={darkMode}
             />
-          </svg>
+            <svg
+              ref={minimapRef}
+              viewBox={`${plan.viewBox.minX} ${plan.viewBox.minY} ${plan.viewBox.width} ${plan.viewBox.height}`}
+              className="absolute inset-0 w-full h-full block cursor-crosshair"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                minimapDragRef.current = true;
+                e.currentTarget.setPointerCapture(e.pointerId);
+                panFromMinimap(e.clientX, e.clientY, false);
+              }}
+              onPointerMove={(e) => {
+                if (!minimapDragRef.current) return;
+                panFromMinimap(e.clientX, e.clientY, false);
+              }}
+              onPointerUp={(e) => {
+                if (minimapDragRef.current) {
+                  minimapDragRef.current = false;
+                  try {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  } catch {
+                    // ignore
+                  }
+                  commitViewport(liveVbRef.current);
+                }
+              }}
+            >
+              <rect
+                ref={minimapRectRef}
+                x={culledVb.x}
+                y={culledVb.y}
+                width={culledVb.w}
+                height={culledVb.h}
+                fill="rgba(2, 132, 199, 0.14)"
+                stroke="#0284C7"
+                strokeWidth={Math.max(plan.viewBox.width * 0.012, 0.5)}
+                pointerEvents="none"
+              />
+            </svg>
+          </div>
         </div>
       )}
 
@@ -1162,4 +1747,3 @@ export function SvgPlanViewer({
     </div>
   );
 }
-
