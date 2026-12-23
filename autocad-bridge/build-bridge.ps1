@@ -1,4 +1,12 @@
 $ErrorActionPreference = "Stop"
+try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}
+
+$DotnetCmd = Get-Command dotnet -ErrorAction SilentlyContinue
+if (-not $DotnetCmd) {
+    Write-Host "[ERROR] Le SDK .NET (commande 'dotnet') est introuvable dans PATH." -ForegroundColor Red
+    Write-Host "Installez le .NET 8 SDK depuis https://dotnet.microsoft.com/download puis redemarrez votre terminal." -ForegroundColor Yellow
+    exit 1
+}
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Csproj = Join-Path $ScriptDir "src\KjlAutoCadBridge.csproj"
@@ -16,11 +24,35 @@ function Find-AcadDir($year, $defaultDir) {
     if (Test-Path (Join-Path $defaultDir "acdbmgd.dll")) {
         return $defaultDir
     }
-    $candidates = Get-ChildItem "C:\Program Files\Autodesk" -Directory -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -like "*AutoCAD*$year*" }
-    foreach ($dir in $candidates) {
-        if (Test-Path (Join-Path $dir.FullName "acdbmgd.dll")) {
-            return $dir.FullName
+    $regRoots = @(
+        "HKLM:\SOFTWARE\Autodesk\AutoCAD",
+        "HKLM:\SOFTWARE\WOW6432Node\Autodesk\AutoCAD"
+    )
+    foreach ($root in $regRoots) {
+        if (-not (Test-Path $root)) { continue }
+        $keys = Get-ChildItem $root -Recurse -ErrorAction SilentlyContinue
+        foreach ($k in $keys) {
+            try {
+                $props = Get-ItemProperty -Path $k.PSPath -ErrorAction SilentlyContinue
+                $loc = [string]($props.AcadLocation)
+                if (-not [string]::IsNullOrWhiteSpace($loc) -and $loc -like "*$year*") {
+                    if (Test-Path (Join-Path $loc "acdbmgd.dll")) {
+                        return $loc
+                    }
+                }
+            } catch {}
+        }
+    }
+    $drives = Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue
+    foreach ($drv in $drives) {
+        $autodeskDir = Join-Path $drv.Root "Program Files\Autodesk"
+        if (-not (Test-Path $autodeskDir)) { continue }
+        $candidates = Get-ChildItem $autodeskDir -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like "*AutoCAD*$year*" }
+        foreach ($dir in $candidates) {
+            if (Test-Path (Join-Path $dir.FullName "acdbmgd.dll")) {
+                return $dir.FullName
+            }
         }
     }
     return $null
@@ -42,7 +74,7 @@ foreach ($t in $Targets) {
     foreach ($fw in $t.Frameworks) {
         Write-Host "[BUILD] AutoCAD $($t.Year) ($fw) via $acadDir ..." -ForegroundColor Cyan
         $ErrorActionPreference = "Continue"
-        $outLines = & dotnet build $Csproj -c Release -f $fw -p:AcadSdkDir="$acadDir" -o $outDir 2>&1
+        $outLines = & dotnet build "$Csproj" -c Release -f "$fw" "-p:TargetFrameworks=$fw" "-p:AcadSdkDir=$acadDir" -o "$outDir" --nologo 2>&1
         $exitCode = $LASTEXITCODE
         $ErrorActionPreference = "Stop"
         $lastLog = ($outLines | Out-String).Trim()
@@ -50,6 +82,9 @@ foreach ($t in $Targets) {
             $okFw = $fw
             Write-Host $lastLog
             break
+        }
+        if ($lastLog) {
+            Write-Host $lastLog -ForegroundColor DarkGray
         }
     }
 

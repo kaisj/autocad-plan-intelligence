@@ -566,13 +566,13 @@ export function BridgeAndValidationView({
               )}
 
               {deployError && (
-                <pre className="text-[11px] font-mono text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/60 rounded p-2 overflow-x-auto max-h-36 whitespace-pre-wrap">
+                <pre className="text-[11px] font-mono text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/60 rounded p-2 overflow-x-auto max-h-60 whitespace-pre-wrap">
                   {deployError}
                 </pre>
               )}
 
               {deployOutput && (
-                <pre className="text-[11px] font-mono text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/60 rounded p-2 overflow-x-auto max-h-36 whitespace-pre-wrap">
+                <pre className="text-[11px] font-mono text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/60 rounded p-2 overflow-x-auto max-h-60 whitespace-pre-wrap">
                   {deployOutput}
                 </pre>
               )}

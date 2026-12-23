@@ -6,6 +6,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}
 $EnableAutoStart = if ($NoAutoStart) { $false } elseif ($AutoStart) { $true } else { $true }
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -47,17 +48,60 @@ $Targets = @(
     @{ Year = "2027"; Frameworks = @("net10.0-windows", "net9.0-windows", "net8.0-windows"); SeriesMin = "R25.2"; SeriesMax = "R26.9"; DefaultDir = "C:\Program Files\Autodesk\AutoCAD 2027" }
 )
 
+$DotnetCmd = Get-Command dotnet -ErrorAction SilentlyContinue
+if (-not $DotnetCmd) {
+    Write-Host "[ERROR] Le SDK .NET (commande 'dotnet') est introuvable dans PATH." -ForegroundColor Red
+    Write-Host "Installez le .NET 8 SDK depuis https://dotnet.microsoft.com/download puis redemarrez votre terminal." -ForegroundColor Yellow
+    exit 1
+}
+
+try {
+    $dotnetVer = (& dotnet --version 2>$null | Out-String).Trim()
+    if ($dotnetVer) {
+        Write-Host "[INFO] .NET SDK detecte : $dotnetVer" -ForegroundColor Cyan
+    }
+} catch {}
+
 function Find-AcadDir($year, $defaultDir) {
     if (Test-Path (Join-Path $defaultDir "acdbmgd.dll")) {
         return $defaultDir
     }
-    $candidates = Get-ChildItem "C:\Program Files\Autodesk" -Directory -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -like "*AutoCAD*$year*" }
-    foreach ($dir in $candidates) {
-        if (Test-Path (Join-Path $dir.FullName "acdbmgd.dll")) {
-            return $dir.FullName
+
+    # Search Windows Registry (HKLM) for custom AutoCAD install paths
+    $regRoots = @(
+        "HKLM:\SOFTWARE\Autodesk\AutoCAD",
+        "HKLM:\SOFTWARE\WOW6432Node\Autodesk\AutoCAD"
+    )
+    foreach ($root in $regRoots) {
+        if (-not (Test-Path $root)) { continue }
+        $keys = Get-ChildItem $root -Recurse -ErrorAction SilentlyContinue
+        foreach ($k in $keys) {
+            try {
+                $props = Get-ItemProperty -Path $k.PSPath -ErrorAction SilentlyContinue
+                $loc = [string]($props.AcadLocation)
+                if (-not [string]::IsNullOrWhiteSpace($loc) -and $loc -like "*$year*") {
+                    if (Test-Path (Join-Path $loc "acdbmgd.dll")) {
+                        return $loc
+                    }
+                }
+            } catch {}
         }
     }
+
+    # Search Program Files\Autodesk across all fixed filesystem drives
+    $drives = Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue
+    foreach ($drv in $drives) {
+        $autodeskDir = Join-Path $drv.Root "Program Files\Autodesk"
+        if (-not (Test-Path $autodeskDir)) { continue }
+        $candidates = Get-ChildItem $autodeskDir -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like "*AutoCAD*$year*" }
+        foreach ($dir in $candidates) {
+            if (Test-Path (Join-Path $dir.FullName "acdbmgd.dll")) {
+                return $dir.FullName
+            }
+        }
+    }
+
     return $null
 }
 
@@ -155,7 +199,13 @@ foreach ($t in $Targets) {
     }
 
     if (Test-Path $targetContentDir) {
-        Remove-Item -Recurse -Force $targetContentDir
+        try {
+            Remove-Item -Recurse -Force $targetContentDir -ErrorAction Stop
+        } catch {
+            Write-Host "[LOCKED] Impossible de nettoyer $targetContentDir ($($_.Exception.Message)). Fermez AutoCAD/accoreconsole.exe ou relancez avec -CloseAutoCAD." -ForegroundColor Yellow
+            $LockedVersions += $t.Year
+            continue
+        }
     }
     New-Item -ItemType Directory -Force -Path $targetContentDir | Out-Null
 
@@ -164,7 +214,7 @@ foreach ($t in $Targets) {
     foreach ($fw in $t.Frameworks) {
         Write-Host "[BUILD + DEPLOY] AutoCAD $($t.Year) ($fw) via $acadDir ..." -ForegroundColor Cyan
         $ErrorActionPreference = "Continue"
-        $outLines = & dotnet build $Csproj -c Release -f $fw -p:AcadSdkDir="$acadDir" -o $targetContentDir 2>&1
+        $outLines = & dotnet build "$Csproj" -c Release -f "$fw" "-p:TargetFrameworks=$fw" "-p:AcadSdkDir=$acadDir" -o "$targetContentDir" --nologo 2>&1
         $exitCode = $LASTEXITCODE
         $ErrorActionPreference = "Stop"
         $lastLog = ($outLines | Out-String).Trim()
@@ -174,6 +224,9 @@ foreach ($t in $Targets) {
             break
         }
         Write-Host "[RETRY] AutoCAD $($t.Year) avec $fw non compatible, tentative suivante..." -ForegroundColor DarkYellow
+        if ($lastLog) {
+            Write-Host $lastLog -ForegroundColor DarkGray
+        }
     }
 
     if (-not $succeededFramework) {

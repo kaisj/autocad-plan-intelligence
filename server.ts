@@ -1899,13 +1899,17 @@ async function startServer() {
       autoStart ? '-AutoStart' : '-NoAutoStart',
     ];
 
-    execFile('powershell.exe', args, { cwd: __dirname, timeout: 120000 }, (err, stdout, stderr) => {
-      const output = [stdout, stderr].filter(Boolean).join('\n').trim();
-      const status = getWindowsBundleInfo();
-      if (err) {
-        res.status(500).json({ ok: false, error: err.message, output, ...status });
-        return;
-      }
+    execFile(
+      'powershell.exe',
+      args,
+      { cwd: __dirname, timeout: 300000, maxBuffer: 10 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        const output = [stdout, stderr].filter(Boolean).join('\n').trim();
+        const status = getWindowsBundleInfo();
+        if (err) {
+          res.status(500).json({ ok: false, error: err.message, output: output || err.message, ...status });
+          return;
+        }
       const log = appendLog({
         direction: 'System',
         action: 'BRIDGE_AUTO_DEPLOYED',
