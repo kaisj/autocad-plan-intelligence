@@ -1,0 +1,830 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  DEFAULT_PROGRESS_BRACKETS,
+  DEFAULT_STATUS_CONFIGS,
+} from './cad/geometryEngine';
+import { buildCurbsideArrangementPlan } from './cad/samplePlans';
+import { AnalyticsDashboard } from './components/AnalyticsDashboard';
+import { AnomaliesValidationView } from './components/AnomaliesValidationView';
+import { BottomDiagnosticsDrawer } from './components/BottomDiagnosticsDrawer';
+import { BridgeAndValidationView } from './components/BridgeAndValidationView';
+import { ConflictResolutionModal } from './components/ConflictResolutionModal';
+import { DetectionAndLotsView } from './components/DetectionAndLotsView';
+import { LayerAndFilterSidebar } from './components/LayerAndFilterSidebar';
+import { PrintPdfModal } from './components/PrintPdfModal';
+import { SvgPlanViewer } from './components/SvgPlanViewer';
+import { TopToolbar, type WorkspaceTab } from './components/TopToolbar';
+import { VisualCustomizerModal } from './components/VisualCustomizerModal';
+import { ZoneInspectorPanel } from './components/ZoneInspectorPanel';
+import {
+  bridgeApi,
+  ConflictError,
+  type DocumentSummary,
+} from './services/bridgeClient';
+import type {
+  ClassificationRule,
+  ConflictRecord,
+  PlanDocument,
+  SyncLogEntry,
+  SyncMode,
+  ValidationStatus,
+  VisualPreferences,
+  ZoneEntity,
+  ZoneMetadata,
+  ZoneStatus,
+} from './types/cad';
+
+const OFFLINE_SNAPSHOT_KEY = 'kjl_autocad_offline_snapshot_v1';
+const LOCAL_PREFS_KEY = 'kjl_autocad_visual_prefs_v1';
+
+const DEFAULT_PREFS: VisualPreferences = {
+  language: 'fr',
+  darkMode: false,
+  density: 'comfortable',
+  symbologyMode: 'LOT',
+  showLegend: true,
+  progressBrackets: DEFAULT_PROGRESS_BRACKETS,
+  customStatuses: DEFAULT_STATUS_CONFIGS,
+  kpiMethod: 'weighted',
+};
+
+function loadInitialPrefs(): VisualPreferences {
+  try {
+    const raw = localStorage.getItem(LOCAL_PREFS_KEY);
+    if (!raw) return DEFAULT_PREFS;
+    return { ...DEFAULT_PREFS, ...JSON.parse(raw) };
+  } catch {
+    return DEFAULT_PREFS;
+  }
+}
+
+export default function App() {
+  const [prefs, setPrefs] = useState<VisualPreferences>(loadInitialPrefs);
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('plan');
+  const [customizerOpen, setCustomizerOpen] = useState(false);
+  const [printPdfOpen, setPrintPdfOpen] = useState(false);
+
+  const [plan, setPlan] = useState<PlanDocument>(() => buildCurbsideArrangementPlan());
+  const [documents, setDocuments] = useState<DocumentSummary[]>([]);
+  const [safetyMode, setSafetyMode] = useState<SyncMode>('READ_ONLY');
+  const [bridgeMode, setBridgeMode] = useState<'workspace' | 'local-autocad' | 'offline'>('workspace');
+  const [localBridgeUrl, setLocalBridgeUrl] = useState('http://127.0.0.1:5080');
+  const [localBridgeToken, setLocalBridgeToken] = useState('');
+  const [wsConnected, setWsConnected] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(false);
+
+  // Filters & isolation
+  const [hiddenLayers, setHiddenLayers] = useState<Set<string>>(() => new Set());
+  const [isolatedLotId, setIsolatedLotId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<ZoneStatus | 'ALL'>('ALL');
+  const [validationFilter, setValidationFilter] = useState<ValidationStatus | 'ALL'>('ALL');
+  const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
+  const [backgroundOpacity, setBackgroundOpacity] = useState(0.85);
+
+  // Selection, hover & focus-to-zone
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [focusZoneTrigger, setFocusZoneTrigger] = useState<{ uuid: string; nonce: number } | null>(null);
+
+  // Undo stack for batch rules/assignments
+  const [undoStack, setUndoStack] = useState<
+    Array<Array<{ uuid: string; lotId?: string; lot: string; category: string; code: string; status: ZoneStatus; progress: number; customColor?: string }>>
+  >([]);
+
+  // Diagnostics, sync log & conflicts
+  const [syncLogs, setSyncLogs] = useState<SyncLogEntry[]>([]);
+  const [isSaving, setIsSaving] = useState(false);
+  const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
+  const [conflict, setConflict] = useState<ConflictRecord | null>(null);
+  const [hasOfflineSnapshot, setHasOfflineSnapshot] = useState(() => {
+    try {
+      return Boolean(localStorage.getItem(OFFLINE_SNAPSHOT_KEY));
+    } catch {
+      return false;
+    }
+  });
+
+  const wsRef = useRef<WebSocket | null>(null);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', prefs.darkMode);
+    try {
+      localStorage.setItem(LOCAL_PREFS_KEY, JSON.stringify(prefs));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [prefs]);
+
+  const handleUpdatePrefs = async (patch: Partial<VisualPreferences>) => {
+    setPrefs((prev) => ({ ...prev, ...patch }));
+    if (bridgeMode === 'workspace') {
+      try {
+        await bridgeApi.updatePreferences(patch);
+      } catch {
+        // non-blocking
+      }
+    }
+  };
+
+  const connectWebSocket = useCallback((wsUrl: string) => {
+    if (wsRef.current) {
+      wsRef.current.close();
+      wsRef.current = null;
+    }
+    const ws = new WebSocket(wsUrl);
+    wsRef.current = ws;
+
+    ws.onopen = () => setWsConnected(true);
+    ws.onclose = () => setWsConnected(false);
+    ws.onerror = () => setWsConnected(false);
+
+    ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data) as {
+          type: string;
+          payload: Record<string, unknown>;
+        };
+        if (msg.type === 'zone:updated') {
+          const updatedZone = (msg.payload.zone ?? msg.payload) as ZoneEntity;
+          const docRev = msg.payload.documentRevision as number | undefined;
+          const log = msg.payload.log as SyncLogEntry | undefined;
+
+          setPlan((prev) => ({
+            ...prev,
+            document: {
+              ...prev.document,
+              revision: docRev ?? prev.document.revision + 1,
+            },
+            zones: prev.zones.map((z) =>
+              z.uuid === updatedZone.uuid ? updatedZone : z
+            ),
+          }));
+          if (log) setSyncLogs((prev) => [log, ...prev].slice(0, 200));
+        } else if (msg.type === 'plan:updated' || msg.type === 'document:switched') {
+          const nextPlan = (msg.payload.plan ?? msg.payload) as PlanDocument;
+          const log = msg.payload.log as SyncLogEntry | undefined;
+          if (nextPlan && Array.isArray(nextPlan.zones)) {
+            setPlan(nextPlan);
+          }
+          if (log) setSyncLogs((prev) => [log, ...prev].slice(0, 200));
+        } else if (msg.type === 'safety:changed') {
+          const mode = msg.payload.safetyMode as SyncMode;
+          const log = msg.payload.log as SyncLogEntry | undefined;
+          if (mode) setSafetyMode(mode);
+          if (log) setSyncLogs((prev) => [log, ...prev].slice(0, 200));
+        } else if (msg.type === 'preferences:updated') {
+          setPrefs((prev) => ({ ...prev, ...(msg.payload as Partial<VisualPreferences>) }));
+        } else if (msg.type === 'cad:command') {
+          const log = msg.payload.log as SyncLogEntry | undefined;
+          if (log) setSyncLogs((prev) => [log, ...prev].slice(0, 200));
+        }
+      } catch {
+        // ignore malformed frames
+      }
+    };
+  }, []);
+
+  const initWorkspaceBridge = useCallback(async () => {
+    try {
+      const session = await bridgeApi.bootstrapWorkspaceSession();
+      setSafetyMode(session.safetyMode);
+      if (session.preferences) {
+        setPrefs((prev) => ({ ...prev, ...session.preferences }));
+      }
+      setBridgeMode('workspace');
+      const [docsRes, activePlan, logs] = await Promise.all([
+        bridgeApi.getDocuments(),
+        bridgeApi.getPlan(),
+        bridgeApi.getSyncLog(),
+      ]);
+      setDocuments(docsRes.documents);
+      setPlan(activePlan);
+      setSyncLogs(logs);
+
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      connectWebSocket(`${proto}//${window.location.host}/ws?token=${encodeURIComponent(session.token)}`);
+    } catch {
+      setBridgeMode('offline');
+    }
+  }, [connectWebSocket]);
+
+  useEffect(() => {
+    initWorkspaceBridge();
+    return () => {
+      wsRef.current?.close();
+    };
+  }, [initWorkspaceBridge]);
+
+  const handleConnectLocalBridge = async (url: string, token: string) => {
+    const cleanUrl = url.replace(/\/$/, '');
+    setLocalBridgeUrl(cleanUrl);
+    setLocalBridgeToken(token);
+    bridgeApi.setConfig({ mode: 'local-autocad', baseUrl: cleanUrl, token });
+    setBridgeMode('local-autocad');
+
+    try {
+      const activePlan = await bridgeApi.getPlan();
+      setPlan(activePlan);
+      setSelectedIds(new Set());
+      const wsBase = cleanUrl.replace(/^http/i, 'ws');
+      connectWebSocket(`${wsBase}/ws?token=${encodeURIComponent(token)}`);
+    } catch (err) {
+      setSaveFeedback(`Local AutoCAD Bridge error: ${(err as Error).message}`);
+    }
+  };
+
+  const handleSwitchDocument = async (docId: string) => {
+    if (bridgeMode === 'offline') return;
+    setIsSyncing(true);
+    try {
+      const { plan: nextPlan } = await bridgeApi.switchDocument(docId);
+      setPlan(nextPlan);
+      setSelectedIds(new Set());
+      setHiddenLayers(new Set());
+      setIsolatedLotId(null);
+      setCategoryFilter('ALL');
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
+  const handleFullSync = async () => {
+    if (bridgeMode === 'offline') return;
+    setIsSyncing(true);
+    try {
+      const { plan: nextPlan } = await bridgeApi.triggerFullSync();
+      setPlan(nextPlan);
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
+  const handleSafetyModeChange = async (mode: SyncMode) => {
+    if (bridgeMode === 'workspace') {
+      await bridgeApi.setSafetyMode(mode);
+    }
+    setSafetyMode(mode);
+  };
+
+  const handleSelectZone = useCallback((uuid: string | null, multi: boolean) => {
+    setSaveFeedback(null);
+    if (!uuid) {
+      setSelectedIds(new Set());
+      return;
+    }
+    setSelectedIds((prev) => {
+      if (!multi) return new Set([uuid]);
+      const next = new Set(prev);
+      if (next.has(uuid)) next.delete(uuid);
+      else next.add(uuid);
+      return next;
+    });
+  }, []);
+
+  const handleFocusZoneOnPlan = useCallback((uuid: string) => {
+    setSelectedIds(new Set([uuid]));
+    setActiveTab('plan');
+    setFocusZoneTrigger({ uuid, nonce: Date.now() });
+  }, []);
+
+  const handleSaveMetadata = async (
+    uuid: string,
+    metadata: Partial<ZoneMetadata>,
+    expectedRevision: number,
+    forceOverwrite = false,
+    appOnly = false
+  ) => {
+    setIsSaving(true);
+    setSaveFeedback(null);
+    try {
+      if (bridgeMode === 'offline') {
+        setPlan((prev) => ({
+          ...prev,
+          zones: prev.zones.map((z) =>
+            z.uuid === uuid
+              ? {
+                  ...z,
+                  code: metadata.code ?? z.code,
+                  name: metadata.name ?? z.name,
+                  metadata: { ...z.metadata, ...metadata },
+                  revision: z.revision + 1,
+                  updatedAt: new Date().toISOString(),
+                  updatedBy: 'Dashboard',
+                }
+              : z
+          ),
+        }));
+        setSaveFeedback(
+          prefs.language === 'fr'
+            ? 'Enregistré en mode hors-ligne.'
+            : 'Saved locally in Offline Snapshot mode.'
+        );
+        return;
+      }
+
+      const res = await bridgeApi.patchZoneMetadata(
+        uuid,
+        metadata,
+        expectedRevision,
+        forceOverwrite,
+        appOnly
+      );
+      setPlan((prev) => ({
+        ...prev,
+        document: {
+          ...prev.document,
+          revision: res.documentRevision ?? prev.document.revision + 1,
+        },
+        zones: prev.zones.map((z) => (z.uuid === uuid ? res.zone : z)),
+      }));
+      setSaveFeedback(
+        appOnly
+          ? prefs.language === 'fr'
+            ? `Enregistré en base applicative (Rev ${res.zone.revision}).`
+            : `Saved to App DB (Rev ${res.zone.revision}).`
+          : prefs.language === 'fr'
+            ? `Synchronisé vers AutoCAD (Rev ${res.zone.revision}).`
+            : `Committed Rev ${res.zone.revision} to bridge.`
+      );
+    } catch (err) {
+      if (err instanceof ConflictError) {
+        const target = plan.zones.find((z) => z.uuid === uuid);
+        if (target) {
+          setConflict({
+            id: `${uuid}-${Date.now()}`,
+            zoneUuid: uuid,
+            zoneCode: target.code,
+            handle: target.handle,
+            detectedAt: new Date().toISOString(),
+            localRevision: expectedRevision,
+            serverRevision: err.serverRevision,
+            localMetadata: { ...target.metadata, ...metadata },
+            serverMetadata: err.serverMetadata,
+            reason: err.message,
+          });
+        }
+      } else {
+        setSaveFeedback((err as Error).message);
+      }
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  // Lot CRUD handlers
+  const handleCreateLot = async (input: { code: string; name: string; colorHex: string }) => {
+    if (bridgeMode === 'workspace') {
+      const res = await bridgeApi.createLot(input);
+      setPlan(res.plan);
+    }
+  };
+
+  const handleToggleLotVisible = async (lotId: string) => {
+    const lot = (plan.lots ?? []).find((l) => l.id === lotId);
+    if (!lot) return;
+    if (bridgeMode === 'workspace') {
+      const res = await bridgeApi.updateLot(lotId, { visible: !lot.visible });
+      setPlan(res.plan);
+    } else {
+      setPlan((prev) => ({
+        ...prev,
+        lots: (prev.lots ?? []).map((l) =>
+          l.id === lotId ? { ...l, visible: !l.visible } : l
+        ),
+      }));
+    }
+  };
+
+  const handleDeleteLot = async (lotId: string) => {
+    if (bridgeMode === 'workspace') {
+      const res = await bridgeApi.deleteLot(lotId);
+      setPlan(res.plan);
+      if (isolatedLotId === lotId) setIsolatedLotId(null);
+    }
+  };
+
+  const handleSaveRules = async (rules: ClassificationRule[]) => {
+    if (bridgeMode === 'workspace') {
+      await bridgeApi.saveRules(rules);
+    }
+    setPlan((prev) => ({ ...prev, rules }));
+  };
+
+  const handleApplyBatchUpdates = async (
+    updates: Array<{
+      uuid: string;
+      lotId?: string;
+      category?: string;
+      code?: string;
+      status?: ZoneStatus;
+      progress?: number;
+      customColor?: string;
+      validationStatus?: ValidationStatus;
+    }>,
+    actionLabel: string
+  ) => {
+    // Capture undo snapshot before applying
+    const affectedIds = new Set(updates.map((u) => u.uuid));
+    const snapshot = plan.zones
+      .filter((z) => affectedIds.has(z.uuid))
+      .map((z) => ({
+        uuid: z.uuid,
+        lotId: z.metadata.lotId,
+        lot: z.metadata.lot,
+        category: z.metadata.category,
+        code: z.code,
+        status: z.metadata.status,
+        progress: z.metadata.progress,
+        customColor: z.metadata.customColor,
+      }));
+    setUndoStack((prev) => [snapshot, ...prev].slice(0, 10));
+
+    if (bridgeMode === 'workspace') {
+      const res = await bridgeApi.batchUpdateZones(updates, actionLabel);
+      setPlan(res.plan);
+    }
+  };
+
+  const handleUndoLastBatch = async () => {
+    const [latest, ...rest] = undoStack;
+    if (!latest) return;
+    setUndoStack(rest);
+    if (bridgeMode === 'workspace') {
+      const res = await bridgeApi.batchUpdateZones(latest, 'UNDO_LAST_BATCH');
+      setPlan(res.plan);
+    }
+  };
+
+  const handleResolveZone = async (
+    uuid: string,
+    payload: {
+      selectedCode?: string;
+      manualName?: string;
+      closeContour?: boolean;
+      validationStatus?: ValidationStatus;
+    }
+  ) => {
+    if (bridgeMode === 'workspace') {
+      const res = await bridgeApi.resolveZoneAnomaly(uuid, payload);
+      setPlan(res.plan);
+    }
+  };
+
+  const handleServerPlanActivated = async (nextPlan: PlanDocument) => {
+    setPlan(nextPlan);
+    if (bridgeMode !== 'offline') {
+      try {
+        const docsRes = await bridgeApi.getDocuments();
+        setDocuments(docsRes.documents);
+      } catch {
+        // ignore if unavailable in direct bridge mode
+      }
+    }
+    setSelectedIds(new Set());
+    setHiddenLayers(new Set());
+    setIsolatedLotId(null);
+    setCategoryFilter('ALL');
+    setActiveTab('plan');
+  };
+
+  const handleImportPlan = async (nextPlan: PlanDocument) => {
+    if (bridgeMode === 'workspace') {
+      const { plan: serverPlan } = await bridgeApi.importPlan(nextPlan);
+      await handleServerPlanActivated(serverPlan);
+      return;
+    }
+    await handleServerPlanActivated(nextPlan);
+  };
+
+  const handleSaveOfflineSnapshot = () => {
+    localStorage.setItem(OFFLINE_SNAPSHOT_KEY, JSON.stringify(plan));
+    setHasOfflineSnapshot(true);
+  };
+
+  const handleLoadOfflineSnapshot = () => {
+    const raw = localStorage.getItem(OFFLINE_SNAPSHOT_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as PlanDocument;
+    setBridgeMode('offline');
+    wsRef.current?.close();
+    setPlan(parsed);
+    setSelectedIds(new Set());
+  };
+
+  const categories = useMemo(
+    () => Array.from(new Set(plan.zones.map((z) => z.metadata.category || z.layer))),
+    [plan.zones]
+  );
+
+  const hiddenLotIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const l of plan.lots ?? []) {
+      if (!l.visible) set.add(l.id);
+    }
+    return set;
+  }, [plan.lots]);
+
+  const filteredZones = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return plan.zones.filter((z) => {
+      if (hiddenLayers.has(z.layer)) return false;
+      const lotKey = z.metadata.lotId || 'lot-unassigned';
+      if (isolatedLotId && lotKey !== isolatedLotId) return false;
+      if (hiddenLotIds.has(lotKey)) return false;
+      if (statusFilter !== 'ALL' && z.metadata.status !== statusFilter) return false;
+      if (validationFilter !== 'ALL' && (z.validationStatus ?? 'TO_VERIFY') !== validationFilter) {
+        return false;
+      }
+      if (categoryFilter !== 'ALL' && (z.metadata.category || z.layer) !== categoryFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        z.code.toLowerCase().includes(q) ||
+        z.name.toLowerCase().includes(q) ||
+        z.handle.toLowerCase().includes(q) ||
+        z.uuid.toLowerCase().includes(q) ||
+        z.metadata.contractor.toLowerCase().includes(q) ||
+        z.metadata.lot.toLowerCase().includes(q)
+      );
+    });
+  }, [
+    plan.zones,
+    hiddenLayers,
+    isolatedLotId,
+    hiddenLotIds,
+    statusFilter,
+    validationFilter,
+    categoryFilter,
+    searchQuery,
+  ]);
+
+  const selectedZones = useMemo(
+    () => plan.zones.filter((z) => selectedIds.has(z.uuid)),
+    [plan.zones, selectedIds]
+  );
+
+  const anomalyCount = useMemo(
+    () =>
+      plan.zones.filter(
+        (z) =>
+          z.validationStatus !== 'VALIDATED' ||
+          (z.anomalies?.some((a) => !a.resolved) ?? false)
+      ).length,
+    [plan.zones]
+  );
+
+  return (
+    <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-50 dark:bg-[#0B1120] text-slate-900 dark:text-slate-100">
+      <TopToolbar
+        lang={prefs.language}
+        onChangeLang={(language) => handleUpdatePrefs({ language })}
+        activeTab={activeTab}
+        onTabChange={setActiveTab}
+        anomalyCount={anomalyCount}
+        documents={documents}
+        activeDocumentId={plan.document.id}
+        activeDocumentName={plan.document.name}
+        onSwitchDocument={handleSwitchDocument}
+        safetyMode={safetyMode}
+        onSafetyModeChange={handleSafetyModeChange}
+        wsConnected={wsConnected}
+        bridgeMode={bridgeMode}
+        isSyncing={isSyncing}
+        onFullSync={handleFullSync}
+        darkMode={prefs.darkMode}
+        onToggleDarkMode={() => handleUpdatePrefs({ darkMode: !prefs.darkMode })}
+        onOpenCustomizer={() => setCustomizerOpen(true)}
+      />
+
+      {activeTab === 'plan' && (
+        <div className="flex-1 flex min-h-0 overflow-hidden">
+          <LayerAndFilterSidebar
+            lang={prefs.language}
+            prefs={prefs}
+            layers={plan.layers}
+            lots={plan.lots ?? []}
+            hiddenLayers={hiddenLayers}
+            onToggleLayer={(name) =>
+              setHiddenLayers((prev) => {
+                const next = new Set(prev);
+                if (next.has(name)) next.delete(name);
+                else next.add(name);
+                return next;
+              })
+            }
+            onSetAllLayers={(visible) => {
+              if (visible) setHiddenLayers(new Set());
+              else setHiddenLayers(new Set(plan.layers.map((l) => l.name)));
+            }}
+            isolatedLotId={isolatedLotId}
+            onIsolateLot={setIsolatedLotId}
+            onToggleLotVisible={handleToggleLotVisible}
+            onCreateLot={handleCreateLot}
+            onDeleteLot={handleDeleteLot}
+            searchQuery={searchQuery}
+            onSearchChange={setSearchQuery}
+            statusFilter={statusFilter}
+            onStatusFilterChange={setStatusFilter}
+            validationFilter={validationFilter}
+            onValidationFilterChange={setValidationFilter}
+            categoryFilter={categoryFilter}
+            onCategoryFilterChange={setCategoryFilter}
+            categories={categories}
+            symbologyMode={prefs.symbologyMode}
+            onSymbologyModeChange={(symbologyMode) => handleUpdatePrefs({ symbologyMode })}
+            backgroundOpacity={backgroundOpacity}
+            onBackgroundOpacityChange={setBackgroundOpacity}
+            zones={plan.zones}
+            filteredZones={filteredZones}
+            selectedIds={selectedIds}
+            onSelectZone={handleSelectZone}
+            onFocusZoneOnPlan={handleFocusZoneOnPlan}
+          />
+
+          <SvgPlanViewer
+            plan={plan}
+            visibleZones={filteredZones}
+            hiddenLayers={hiddenLayers}
+            selectedIds={selectedIds}
+            hoveredId={hoveredId}
+            onHoverZone={setHoveredId}
+            onSelectZone={handleSelectZone}
+            prefs={prefs}
+            onToggleLegendVisible={() =>
+              handleUpdatePrefs({ showLegend: !prefs.showLegend })
+            }
+            backgroundOpacity={backgroundOpacity}
+            darkMode={prefs.darkMode}
+            focusZoneTrigger={focusZoneTrigger}
+          />
+
+          <ZoneInspectorPanel
+            lang={prefs.language}
+            statuses={prefs.customStatuses}
+            lots={plan.lots ?? []}
+            selectedZones={selectedZones}
+            safetyMode={safetyMode}
+            onZoomInAutoCAD={(uuid) => {
+              if (bridgeMode !== 'offline') {
+                bridgeApi.zoomZoneInAutoCAD(uuid).catch(() => {});
+              }
+            }}
+            onSelectInAutoCAD={(uuid) => {
+              if (bridgeMode !== 'offline') {
+                bridgeApi.selectZoneInAutoCAD(uuid).catch(() => {});
+              }
+            }}
+            onSaveMetadata={(uuid, meta, rev, appOnly) =>
+              handleSaveMetadata(uuid, meta, rev, false, appOnly)
+            }
+            onValidateZone={(uuid, validationStatus) =>
+              handleResolveZone(uuid, { validationStatus })
+            }
+            isSaving={isSaving}
+            saveFeedback={saveFeedback}
+          />
+        </div>
+      )}
+
+      {activeTab === 'detection' && (
+        <DetectionAndLotsView
+          lang={prefs.language}
+          plan={plan}
+          statuses={prefs.customStatuses}
+          selectedIds={selectedIds}
+          canUndo={undoStack.length > 0}
+          onUndoLastBatch={handleUndoLastBatch}
+          onSaveRules={handleSaveRules}
+          onApplyBatchUpdates={handleApplyBatchUpdates}
+          onSelectZoneAndLocate={handleFocusZoneOnPlan}
+        />
+      )}
+
+      {activeTab === 'anomalies' && (
+        <AnomaliesValidationView
+          lang={prefs.language}
+          plan={plan}
+          onResolveZone={handleResolveZone}
+          onBatchValidate={(uuids, status) =>
+            handleApplyBatchUpdates(
+              uuids.map((uuid) => ({ uuid, validationStatus: status })),
+              'BATCH_VALIDATE_ZONES'
+            )
+          }
+          onLocateZone={handleFocusZoneOnPlan}
+        />
+      )}
+
+      {activeTab === 'analytics' && (
+        <AnalyticsDashboard
+          lang={prefs.language}
+          plan={plan}
+          prefs={prefs}
+          onChangeKpiMethod={(kpiMethod) => handleUpdatePrefs({ kpiMethod })}
+          onOpenPrintPdf={() => setPrintPdfOpen(true)}
+          onSelectZoneAndInspect={handleFocusZoneOnPlan}
+        />
+      )}
+
+      {activeTab === 'bridge' && (
+        <BridgeAndValidationView
+          lang={prefs.language}
+          prefs={prefs}
+          plan={plan}
+          bridgeMode={bridgeMode}
+          localBridgeUrl={localBridgeUrl}
+          localBridgeToken={localBridgeToken}
+          onConnectLocalBridge={handleConnectLocalBridge}
+          onUseWorkspaceBridge={initWorkspaceBridge}
+          onToggleOfflineMode={() => {
+            setBridgeMode('offline');
+            wsRef.current?.close();
+          }}
+          onSaveOfflineSnapshot={handleSaveOfflineSnapshot}
+          onLoadOfflineSnapshot={handleLoadOfflineSnapshot}
+          hasOfflineSnapshot={hasOfflineSnapshot}
+          onImportPlan={handleImportPlan}
+          onServerPlanActivated={handleServerPlanActivated}
+          onDownloadZipPackage={async () => {
+            const blob = await bridgeApi.downloadBridgePackage();
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'KJL-AutoCAD-Plan-Intelligence-Package.zip';
+            a.click();
+            URL.revokeObjectURL(url);
+          }}
+          onTriggerExternalCadEvent={async (uuid) => {
+            await bridgeApi.triggerExternalCadEdit(uuid, 10);
+          }}
+          onOpenPrintPdf={() => setPrintPdfOpen(true)}
+        />
+      )}
+
+      <BottomDiagnosticsDrawer
+        lang={prefs.language}
+        plan={plan}
+        diagnostics={plan.diagnostics}
+        syncLogs={syncLogs}
+      />
+
+      <VisualCustomizerModal
+        open={customizerOpen}
+        lang={prefs.language}
+        prefs={prefs}
+        onUpdatePrefs={handleUpdatePrefs}
+        onClose={() => setCustomizerOpen(false)}
+      />
+
+      <PrintPdfModal
+        open={printPdfOpen}
+        lang={prefs.language}
+        plan={plan}
+        zones={filteredZones.length > 0 ? filteredZones : plan.zones}
+        prefs={prefs}
+        onClose={() => setPrintPdfOpen(false)}
+      />
+
+      <ConflictResolutionModal
+        lang={prefs.language}
+        conflict={conflict}
+        onCancel={() => setConflict(null)}
+        onKeepServer={() => {
+          if (!conflict) return;
+          setPlan((prev) => ({
+            ...prev,
+            zones: prev.zones.map((z) =>
+              z.uuid === conflict.zoneUuid
+                ? {
+                    ...z,
+                    metadata: conflict.serverMetadata,
+                    revision: conflict.serverRevision,
+                  }
+                : z
+            ),
+          }));
+          setConflict(null);
+          setSaveFeedback(
+            prefs.language === 'fr'
+              ? 'Révision AutoCAD conservée.'
+              : 'Accepted latest AutoCAD revision.'
+          );
+        }}
+        onForceLocal={async () => {
+          if (!conflict) return;
+          const c = conflict;
+          setConflict(null);
+          await handleSaveMetadata(
+            c.zoneUuid,
+            c.localMetadata,
+            c.serverRevision,
+            true,
+            false
+          );
+        }}
+      />
+    </div>
+  );
+}

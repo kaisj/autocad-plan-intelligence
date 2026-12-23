@@ -1,0 +1,431 @@
+import type {
+  CadDiagnostic,
+  ClassificationRule,
+  LotEntity,
+  PlanDocument,
+  SyncLogEntry,
+  SyncMode,
+  ValidationStatus,
+  VisualPreferences,
+  ZoneEntity,
+  ZoneMetadata,
+  ZoneStatus,
+} from '../types/cad';
+
+export interface DocumentSummary {
+  id: string;
+  name: string;
+  projectName: string;
+  units: string;
+  revision: number;
+  zoneCount: number;
+  sourceType: string;
+}
+
+export interface BridgeEndpointConfig {
+  mode: 'workspace' | 'local-autocad' | 'offline';
+  baseUrl: string;
+  token: string;
+}
+
+export class ConflictError extends Error {
+  serverRevision: number;
+  serverMetadata: ZoneMetadata;
+  constructor(message: string, serverRevision: number, serverMetadata: ZoneMetadata) {
+    super(message);
+    this.name = 'ConflictError';
+    this.serverRevision = serverRevision;
+    this.serverMetadata = serverMetadata;
+  }
+}
+
+export class BridgeApiClient {
+  private workspaceToken = '';
+  private config: BridgeEndpointConfig = {
+    mode: 'workspace',
+    baseUrl: '',
+    token: '',
+  };
+
+  setConfig(next: BridgeEndpointConfig) {
+    this.config = next;
+  }
+
+  getConfig(): BridgeEndpointConfig {
+    return this.config;
+  }
+
+  private url(path: string): string {
+    const base = this.config.baseUrl.replace(/\/$/, '');
+    return `${base}${path}`;
+  }
+
+  private headers(): Record<string, string> {
+    const h: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (this.config.token) {
+      h['Authorization'] = `Bearer ${this.config.token}`;
+    }
+    return h;
+  }
+
+  private workspaceHeaders(): Record<string, string> {
+    const h: Record<string, string> = { 'Content-Type': 'application/json' };
+    const tok = this.workspaceToken || this.config.token;
+    if (tok) {
+      h['Authorization'] = `Bearer ${tok}`;
+    }
+    return h;
+  }
+
+  async bootstrapWorkspaceSession(): Promise<{
+    token: string;
+    safetyMode: SyncMode;
+    activeDocumentId: string;
+    preferences?: VisualPreferences;
+  }> {
+    const res = await fetch('/api/session');
+    if (!res.ok) throw new Error('Failed to initialize bridge session.');
+    const data = await res.json();
+    this.workspaceToken = data.token;
+    this.config = {
+      mode: 'workspace',
+      baseUrl: '',
+      token: data.token,
+    };
+    return data;
+  }
+
+  async updatePreferences(patch: Partial<VisualPreferences>): Promise<VisualPreferences> {
+    const res = await fetch(this.url('/api/preferences'), {
+      method: 'PATCH',
+      headers: this.headers(),
+      body: JSON.stringify(patch),
+    });
+    if (!res.ok) throw new Error('Failed to persist preferences.');
+    return res.json();
+  }
+
+  async getDocuments(): Promise<{ activeDocumentId: string; documents: DocumentSummary[] }> {
+    const res = await fetch(this.url('/api/documents'), { headers: this.headers() });
+    if (!res.ok) throw new Error('Failed to load drawings list.');
+    return res.json();
+  }
+
+  async switchDocument(documentId: string): Promise<{ plan: PlanDocument; log: SyncLogEntry }> {
+    const res = await fetch(this.url('/api/documents/switch'), {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({ documentId }),
+    });
+    if (!res.ok) throw new Error('Failed to switch active drawing.');
+    return res.json();
+  }
+
+  async importPlan(plan: PlanDocument): Promise<{ plan: PlanDocument; log: SyncLogEntry }> {
+    const res = await fetch(this.url('/api/documents/import'), {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify(plan),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || 'Failed to import plan.');
+    }
+    return res.json();
+  }
+
+  async getPlan(): Promise<PlanDocument> {
+    const res = await fetch(this.url('/api/plan'), { headers: this.headers() });
+    if (!res.ok) throw new Error('Failed to fetch extracted plan.');
+    return res.json();
+  }
+
+  async triggerFullSync(): Promise<{ plan: PlanDocument; log?: SyncLogEntry }> {
+    const res = await fetch(this.url('/api/sync'), {
+      method: 'POST',
+      headers: this.headers(),
+    });
+    if (!res.ok) throw new Error('Full synchronization failed.');
+    const data = await res.json();
+    if (data.schemaVersion === '1.0') {
+      return { plan: data as PlanDocument };
+    }
+    return data;
+  }
+
+  async setSafetyMode(mode: SyncMode): Promise<{ safetyMode: SyncMode; log: SyncLogEntry }> {
+    const res = await fetch(this.url('/api/safety-mode'), {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({ mode }),
+    });
+    if (!res.ok) throw new Error('Failed to update safety mode.');
+    return res.json();
+  }
+
+  async zoomZoneInAutoCAD(uuid: string): Promise<{ ok: boolean; log?: SyncLogEntry }> {
+    const res = await fetch(this.url(`/api/zoom/${encodeURIComponent(uuid)}`), {
+      method: 'POST',
+      headers: this.headers(),
+    });
+    if (!res.ok) throw new Error('Failed to zoom to zone in AutoCAD.');
+    return res.json();
+  }
+
+  async selectZoneInAutoCAD(uuid: string): Promise<{ ok: boolean; log?: SyncLogEntry }> {
+    const res = await fetch(this.url(`/api/select/${encodeURIComponent(uuid)}`), {
+      method: 'POST',
+      headers: this.headers(),
+    });
+    if (!res.ok) throw new Error('Failed to select zone in AutoCAD.');
+    return res.json();
+  }
+
+  async patchZoneMetadata(
+    uuid: string,
+    metadata: Partial<ZoneMetadata>,
+    expectedRevision: number,
+    forceOverwrite = false,
+    appOnly = false
+  ): Promise<{ zone: ZoneEntity; documentRevision?: number; log?: SyncLogEntry }> {
+    const res = await fetch(this.url(`/api/zones/${encodeURIComponent(uuid)}/metadata`), {
+      method: 'PATCH',
+      headers: this.headers(),
+      body: JSON.stringify({ metadata, expectedRevision, forceOverwrite, appOnly }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 409) {
+      throw new ConflictError(
+        data.error || 'Revision conflict detected.',
+        data.serverRevision,
+        data.serverMetadata
+      );
+    }
+    if (!res.ok) {
+      throw new Error(data.error || `Metadata update failed (${res.status}).`);
+    }
+    return data;
+  }
+
+  async createLot(input: {
+    code?: string;
+    name: string;
+    colorHex?: string;
+  }): Promise<{ lot: LotEntity; plan: PlanDocument; log: SyncLogEntry }> {
+    const res = await fetch(this.url('/api/lots'), {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify(input),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Failed to create lot.');
+    return data;
+  }
+
+  async updateLot(
+    id: string,
+    patch: Partial<LotEntity>
+  ): Promise<{ lot: LotEntity; plan: PlanDocument }> {
+    const res = await fetch(this.url(`/api/lots/${encodeURIComponent(id)}`), {
+      method: 'PATCH',
+      headers: this.headers(),
+      body: JSON.stringify(patch),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Failed to update lot.');
+    return data;
+  }
+
+  async deleteLot(id: string): Promise<{ plan: PlanDocument; log: SyncLogEntry }> {
+    const res = await fetch(this.url(`/api/lots/${encodeURIComponent(id)}`), {
+      method: 'DELETE',
+      headers: this.headers(),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Failed to delete lot.');
+    return data;
+  }
+
+  async saveRules(rules: ClassificationRule[]): Promise<{ rules: ClassificationRule[] }> {
+    const res = await fetch(this.url('/api/rules'), {
+      method: 'PUT',
+      headers: this.headers(),
+      body: JSON.stringify(rules),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Failed to save rules.');
+    return data;
+  }
+
+  async batchUpdateZones(
+    updates: Array<{
+      uuid: string;
+      lotId?: string;
+      category?: string;
+      code?: string;
+      status?: ZoneStatus;
+      progress?: number;
+      customColor?: string;
+      validationStatus?: ValidationStatus;
+    }>,
+    actionLabel?: string
+  ): Promise<{ plan: PlanDocument; modifiedCount: number; log: SyncLogEntry }> {
+    const res = await fetch(this.url('/api/zones/batch'), {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({ updates, actionLabel }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Batch operation failed.');
+    return data;
+  }
+
+  async resolveZoneAnomaly(
+    uuid: string,
+    payload: {
+      selectedCode?: string;
+      manualName?: string;
+      closeContour?: boolean;
+      validationStatus?: ValidationStatus;
+    }
+  ): Promise<{ zone: ZoneEntity; plan: PlanDocument; log: SyncLogEntry }> {
+    const res = await fetch(this.url(`/api/zones/${encodeURIComponent(uuid)}/resolve`), {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Failed to resolve anomaly.');
+    return data;
+  }
+
+  async triggerExternalCadEdit(
+    uuid: string,
+    progressDelta: number,
+    status?: ZoneStatus,
+    observationNote?: string
+  ): Promise<{ zone: ZoneEntity; documentRevision: number; log: SyncLogEntry }> {
+    const res = await fetch(this.url('/api/cad-event/modify'), {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({ uuid, progressDelta, status, observationNote }),
+    });
+    if (!res.ok) throw new Error('Failed to trigger CAD modification event.');
+    return res.json();
+  }
+
+  async getSyncLog(): Promise<SyncLogEntry[]> {
+    const res = await fetch(this.url('/api/sync-log'), { headers: this.headers() });
+    if (!res.ok) return [];
+    return res.json();
+  }
+
+  async getDiagnostics(): Promise<CadDiagnostic[]> {
+    const res = await fetch(this.url('/api/diagnostics'), { headers: this.headers() });
+    if (!res.ok) return [];
+    return res.json();
+  }
+
+  async downloadBridgePackage(): Promise<Blob> {
+    const res = await fetch(this.url('/api/bridge-package'), { headers: this.headers() });
+    if (!res.ok) throw new Error('Failed to generate ZIP package.');
+    return res.blob();
+  }
+
+  async getIrSchema(): Promise<string> {
+    const res = await fetch(this.url('/api/schema/ir'), { headers: this.headers() });
+    if (!res.ok) throw new Error('Failed to load IR JSON Schema.');
+    return res.text();
+  }
+
+  async getSelectionExporterSource(): Promise<string> {
+    const res = await fetch(this.url('/api/bridge-source/selection-exporter'), {
+      headers: this.headers(),
+    });
+    if (!res.ok) throw new Error('Failed to load SelectionExporter.cs source.');
+    return res.text();
+  }
+
+  async getBridgeDeployStatus(): Promise<BridgeDeployStatus> {
+    const res = await fetch('/api/bridge/deploy-status', {
+      headers: this.workspaceHeaders(),
+    });
+    if (!res.ok) throw new Error('Failed to check bridge deployment status.');
+    return res.json();
+  }
+
+  async deployAutoCadBridge(autoStart: boolean): Promise<BridgeDeployResult> {
+    const res = await fetch('/api/bridge/deploy', {
+      method: 'POST',
+      headers: this.workspaceHeaders(),
+      body: JSON.stringify({ autoStart }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.output || data.error || 'AutoCAD bridge deployment failed.');
+    }
+    return data;
+  }
+
+  async uninstallAutoCadBridge(): Promise<BridgeDeployResult> {
+    const res = await fetch('/api/bridge/uninstall', {
+      method: 'POST',
+      headers: this.workspaceHeaders(),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.output || data.error || 'AutoCAD bridge uninstall failed.');
+    }
+    return data;
+  }
+
+  async importDwgFile(
+    fileName: string,
+    base64: string
+  ): Promise<{ plan: PlanDocument; log: SyncLogEntry; engine: string }> {
+    const res = await fetch('/api/cad/import-dwg', {
+      method: 'POST',
+      headers: this.workspaceHeaders(),
+      body: JSON.stringify({ fileName, base64 }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || 'Failed to read .DWG file via AutoCAD Bridge.');
+    }
+    return data;
+  }
+
+  async readActiveAutoCadDwg(): Promise<{ plan: PlanDocument; log: SyncLogEntry; dwg: string }> {
+    const res = await fetch('/api/cad/read-active-dwg', {
+      method: 'POST',
+      headers: this.workspaceHeaders(),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || 'Failed to read open .DWG from AutoCAD.');
+    }
+    return data;
+  }
+}
+
+export interface BridgeDeployStatus {
+  isWindows: boolean;
+  installed: boolean;
+  bundlePath: string;
+  installedVersions: string[];
+  autoStartEnabled: boolean;
+  activeSession: {
+    url: string;
+    token: string;
+    dwg?: string;
+    pid?: number;
+    updatedAt?: string;
+  } | null;
+}
+
+export interface BridgeDeployResult extends BridgeDeployStatus {
+  ok: boolean;
+  output: string;
+}
+
+export const bridgeApi = new BridgeApiClient();

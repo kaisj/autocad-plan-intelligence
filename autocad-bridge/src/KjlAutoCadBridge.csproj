@@ -1,0 +1,52 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- Use net10.0-windows (AutoCAD 2027), net8.0-windows (AutoCAD 2025/2026), net48 (AutoCAD 2015/2024) -->
+    <TargetFrameworks>net8.0-windows;net48</TargetFrameworks>
+    <TargetFrameworks Condition="$([MSBuild]::VersionGreaterThanOrEquals('$(NETCoreSdkVersion)', '9.0'))">net9.0-windows;$(TargetFrameworks)</TargetFrameworks>
+    <TargetFrameworks Condition="$([MSBuild]::VersionGreaterThanOrEquals('$(NETCoreSdkVersion)', '10.0'))">net10.0-windows;$(TargetFrameworks)</TargetFrameworks>
+    <PlatformTarget>x64</PlatformTarget>
+    <Platforms>x64</Platforms>
+    <UseWPF Condition="'$(TargetFramework)' != 'net48'">true</UseWPF>
+    <UseWindowsForms Condition="'$(TargetFramework)' != 'net48'">true</UseWindowsForms>
+    <NoWarn>$(NoWarn);MSB3277</NoWarn>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>KjlAutoCadBridge</AssemblyName>
+    <RootNamespace>Kjl.AutoCadBridge</RootNamespace>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+    <!-- Override AcadSdkDir via MSBuild /p:AcadSdkDir="C:\Program Files\Autodesk\AutoCAD 2025" -->
+    <AcadSdkDir Condition="'$(AcadSdkDir)' == '' and '$(TargetFramework)' != 'net48' and Exists('C:\Program Files\Autodesk\AutoCAD 2027\acdbmgd.dll')">C:\Program Files\Autodesk\AutoCAD 2027</AcadSdkDir>
+    <AcadSdkDir Condition="'$(AcadSdkDir)' == '' and '$(TargetFramework)' != 'net48' and Exists('C:\Program Files\Autodesk\AutoCAD 2026\acdbmgd.dll')">C:\Program Files\Autodesk\AutoCAD 2026</AcadSdkDir>
+    <AcadSdkDir Condition="'$(AcadSdkDir)' == '' and '$(TargetFramework)' != 'net48' and Exists('C:\Program Files\Autodesk\AutoCAD 2025\acdbmgd.dll')">C:\Program Files\Autodesk\AutoCAD 2025</AcadSdkDir>
+    <AcadSdkDir Condition="'$(AcadSdkDir)' == '' and '$(TargetFramework)' == 'net48' and Exists('C:\Program Files\Autodesk\AutoCAD 2024\acdbmgd.dll')">C:\Program Files\Autodesk\AutoCAD 2024</AcadSdkDir>
+    <AcadSdkDir Condition="'$(AcadSdkDir)' == '' and '$(TargetFramework)' == 'net48' and Exists('C:\Program Files\Autodesk\AutoCAD 2015\acdbmgd.dll')">C:\Program Files\Autodesk\AutoCAD 2015</AcadSdkDir>
+    <AcadSdkDir Condition="'$(AcadSdkDir)' == ''">C:\Program Files\Autodesk\AutoCAD 2025</AcadSdkDir>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' != 'net48'">
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <Using Remove="System.Windows.Forms" />
+    <Using Remove="System.Drawing" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="accoremgd">
+      <HintPath>$(AcadSdkDir)\accoremgd.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="acdbmgd">
+      <HintPath>$(AcadSdkDir)\acdbmgd.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="acmgd">
+      <HintPath>$(AcadSdkDir)\acmgd.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net48'">
+    <PackageReference Include="System.Text.Json" Version="8.0.5" />
+    <Reference Include="System.Net.Http" />
+  </ItemGroup>
+</Project>

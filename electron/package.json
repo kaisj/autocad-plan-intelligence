@@ -1,0 +1,35 @@
+{
+  "name": "kjl-autocad-plan-intelligence-desktop",
+  "version": "1.0.0",
+  "description": "Windows 10/11 Desktop & Portable Shell for KJL AutoCAD Native Plan Intelligence",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "dist:win": "electron-builder --win nsis portable"
+  },
+  "build": {
+    "appId": "com.kjl.autocad.planintelligence",
+    "productName": "KJL AutoCAD Plan Intelligence",
+    "directories": {
+      "output": "../release"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "../dist/**/*",
+      "../server.ts",
+      "../src/**/*",
+      "../autocad-bridge/**/*"
+    ],
+    "win": {
+      "target": [
+        { "target": "nsis", "arch": ["x64"] },
+        { "target": "portable", "arch": ["x64"] }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  }
+}

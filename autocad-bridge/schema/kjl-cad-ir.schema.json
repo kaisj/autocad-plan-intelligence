@@ -1,0 +1,298 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kjl-cad-intelligence.local/schemas/kjl-cad-ir.schema.json",
+  "title": "KJL AutoCAD Native Plan Intermediate Representation (IR)",
+  "description": "Formal intermediate representation schema between the AutoCAD .NET C# extraction bridge and the React/SVG frontend. Preserves IEEE-754 double-precision coordinates, explicit drawing units, WCS/UCS/OCS coordinate frames, AutoCAD Handles, and persistent application UUIDs.",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "projectId",
+    "document",
+    "coordinateFrame",
+    "entities",
+    "diagnostics"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "projectId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "projectName": {
+      "type": "string"
+    },
+    "document": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "units",
+        "unitToMetersFactor",
+        "unitToMillimetersFactor",
+        "isUnitlessFallback",
+        "revision",
+        "extractedAt"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "units": {
+          "type": "string",
+          "enum": ["Millimeters", "Centimeters", "Meters", "Inches", "Feet", "Unitless"]
+        },
+        "insunitsCode": { "type": "integer", "minimum": 0 },
+        "unitToMetersFactor": { "type": "number", "exclusiveMinimum": 0 },
+        "unitToMillimetersFactor": { "type": "number", "exclusiveMinimum": 0 },
+        "isUnitlessFallback": { "type": "boolean" },
+        "revision": { "type": "integer", "minimum": 1 },
+        "extractedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "coordinateFrame": {
+      "type": "object",
+      "description": "Explicit AutoCAD WCS/UCS/OCS coordinate mapping metadata.",
+      "required": ["targetSystem", "yAxisSvgInverted", "ucsOrigin", "ucsXAxis", "ucsYAxis"],
+      "properties": {
+        "targetSystem": { "type": "string", "enum": ["WCS", "UCS"] },
+        "sourceEntityFramesNormalized": { "type": "boolean" },
+        "yAxisSvgInverted": { "type": "boolean" },
+        "ucsOrigin": { "$ref": "#/$defs/Point3D" },
+        "ucsXAxis": { "$ref": "#/$defs/Vector3D" },
+        "ucsYAxis": { "$ref": "#/$defs/Vector3D" },
+        "ucsZAxis": { "$ref": "#/$defs/Vector3D" }
+      }
+    },
+    "boundingBox": { "$ref": "#/$defs/BoundingBox3D" },
+    "viewBox": {
+      "type": "object",
+      "required": ["minX", "minY", "width", "height"],
+      "properties": {
+        "minX": { "type": "number" },
+        "minY": { "type": "number" },
+        "width": { "type": "number", "exclusiveMinimum": 0 },
+        "height": { "type": "number", "exclusiveMinimum": 0 }
+      }
+    },
+    "entities": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/CadEntityIR" }
+    },
+    "diagnostics": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "severity", "code", "message", "timestamp"],
+        "properties": {
+          "id": { "type": "string" },
+          "severity": { "type": "string", "enum": ["info", "warning", "error"] },
+          "code": { "type": "string" },
+          "message": { "type": "string" },
+          "handle": { "type": ["string", "null"] },
+          "layer": { "type": ["string", "null"] },
+          "timestamp": { "type": "string", "format": "date-time" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "Point2D": {
+      "type": "object",
+      "required": ["x", "y"],
+      "properties": {
+        "x": { "type": "number" },
+        "y": { "type": "number" }
+      }
+    },
+    "Point3D": {
+      "type": "object",
+      "required": ["x", "y", "z"],
+      "properties": {
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "z": { "type": "number" }
+      }
+    },
+    "Vector3D": {
+      "type": "object",
+      "required": ["x", "y", "z"],
+      "properties": {
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "z": { "type": "number" }
+      }
+    },
+    "BoundingBox3D": {
+      "type": "object",
+      "required": ["minX", "minY", "maxX", "maxY"],
+      "properties": {
+        "minX": { "type": "number" },
+        "minY": { "type": "number" },
+        "minZ": { "type": "number" },
+        "maxX": { "type": "number" },
+        "maxY": { "type": "number" },
+        "maxZ": { "type": "number" }
+      }
+    },
+    "BulgeVertex": {
+      "type": "object",
+      "required": ["x", "y", "bulge"],
+      "properties": {
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "z": { "type": "number" },
+        "bulge": { "type": "number" },
+        "startWidth": { "type": "number" },
+        "endWidth": { "type": "number" }
+      }
+    },
+    "CadEntityIR": {
+      "type": "object",
+      "required": [
+        "uuid",
+        "handle",
+        "entityType",
+        "layer",
+        "sourceCoordinateSystem",
+        "normal",
+        "elevation",
+        "geometry",
+        "svgPath"
+      ],
+      "properties": {
+        "uuid": {
+          "type": "string",
+          "format": "uuid",
+          "description": "Persistent application-level UUID stored in AutoCAD Extension Dictionary."
+        },
+        "handle": {
+          "type": "string",
+          "pattern": "^[0-9A-Fa-f]+$",
+          "description": "AutoCAD database hex Handle."
+        },
+        "entityType": {
+          "type": "string",
+          "enum": [
+            "Line",
+            "Arc",
+            "Polyline",
+            "Polyline2d",
+            "Polyline3d",
+            "Circle",
+            "Ellipse",
+            "Hatch",
+            "DBText",
+            "MText"
+          ]
+        },
+        "layer": { "type": "string" },
+        "aciColor": { "type": "integer", "minimum": 0, "maximum": 256 },
+        "trueColorHex": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+        "sourceCoordinateSystem": { "type": "string", "enum": ["WCS", "OCS", "UCS"] },
+        "normal": { "$ref": "#/$defs/Vector3D" },
+        "elevation": { "type": "number" },
+        "isClosed": { "type": "boolean" },
+        "nativeLength": { "type": "number", "minimum": 0 },
+        "lengthMeters": { "type": "number", "minimum": 0 },
+        "nativeArea": { "type": "number", "minimum": 0 },
+        "areaSquareMeters": { "type": "number", "minimum": 0 },
+        "boundingBox": { "$ref": "#/$defs/BoundingBox3D" },
+        "geometry": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": ["kind", "start", "end"],
+              "properties": {
+                "kind": { "const": "Line" },
+                "start": { "$ref": "#/$defs/Point3D" },
+                "end": { "$ref": "#/$defs/Point3D" }
+              }
+            },
+            {
+              "type": "object",
+              "required": ["kind", "center", "radius", "startAngleRad", "endAngleRad", "startPoint", "endPoint"],
+              "properties": {
+                "kind": { "const": "Arc" },
+                "center": { "$ref": "#/$defs/Point3D" },
+                "radius": { "type": "number", "exclusiveMinimum": 0 },
+                "startAngleRad": { "type": "number" },
+                "endAngleRad": { "type": "number" },
+                "totalAngleRad": { "type": "number" },
+                "startPoint": { "$ref": "#/$defs/Point3D" },
+                "endPoint": { "$ref": "#/$defs/Point3D" }
+              }
+            },
+            {
+              "type": "object",
+              "required": ["kind", "closed", "vertices"],
+              "properties": {
+                "kind": { "const": "Polyline" },
+                "closed": { "type": "boolean" },
+                "hasBulges": { "type": "boolean" },
+                "vertices": {
+                  "type": "array",
+                  "minItems": 2,
+                  "items": { "$ref": "#/$defs/BulgeVertex" }
+                }
+              }
+            },
+            {
+              "type": "object",
+              "required": ["kind", "center", "radius"],
+              "properties": {
+                "kind": { "const": "Circle" },
+                "center": { "$ref": "#/$defs/Point3D" },
+                "radius": { "type": "number", "exclusiveMinimum": 0 }
+              }
+            },
+            {
+              "type": "object",
+              "required": ["kind", "contents", "position", "height", "rotationRad"],
+              "properties": {
+                "kind": { "const": "Text" },
+                "contents": { "type": "string" },
+                "position": { "$ref": "#/$defs/Point3D" },
+                "alignmentPoint": { "$ref": "#/$defs/Point3D" },
+                "height": { "type": "number", "exclusiveMinimum": 0 },
+                "rotationRad": { "type": "number" }
+              }
+            }
+          ]
+        },
+        "svgPath": {
+          "type": "object",
+          "required": ["d", "fillRule"],
+          "properties": {
+            "d": { "type": "string" },
+            "fillRule": { "type": "string", "enum": ["evenodd", "nonzero"] }
+          }
+        },
+        "metadata": {
+          "type": "object",
+          "required": ["uuid", "identificationSource"],
+          "properties": {
+            "uuid": { "type": "string", "format": "uuid" },
+            "identificationSource": {
+              "type": "string",
+              "enum": [
+                "EXTENSION_DICTIONARY_UUID",
+                "XDATA",
+                "AUTOCAD_HANDLE",
+                "BLOCK_ATTRIBUTE",
+                "CONTAINED_TEXT"
+              ]
+            },
+            "code": { "type": "string" },
+            "name": { "type": "string" },
+            "lot": { "type": "string" },
+            "status": { "type": "string" },
+            "progress": { "type": "number", "minimum": 0, "maximum": 100 }
+          }
+        }
+      }
+    }
+  }
+}
