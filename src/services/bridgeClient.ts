@@ -22,6 +22,20 @@ export interface DocumentSummary {
   sourceType: string;
 }
 
+export interface SyncStatusResponse {
+  bridgeReachable: boolean;
+  autoCadActiveDocument: string | null;
+  autoCadDocumentId: string | null;
+  autoCadSafetyMode: SyncMode | null;
+  autoCadRevision: number | null;
+  autoCadLastSyncedAt: string | null;
+  safetyMode: SyncMode;
+  activeDocumentId: string;
+  activeDocumentName: string;
+  documentRevision: number;
+  sourceType: string;
+}
+
 export interface BridgeEndpointConfig {
   mode: 'workspace' | 'local-autocad' | 'offline';
   baseUrl: string;
@@ -140,45 +154,76 @@ export class BridgeApiClient {
     return res.json();
   }
 
-  async triggerFullSync(): Promise<{ plan: PlanDocument; log?: SyncLogEntry }> {
+  async getSyncStatus(): Promise<SyncStatusResponse> {
+    const res = await fetch(this.url('/api/sync-status'), { headers: this.headers() });
+    if (!res.ok) throw new Error('Failed to check sync status.');
+    return res.json();
+  }
+
+  async triggerFullSync(): Promise<{
+    plan?: PlanDocument;
+    log?: SyncLogEntry;
+    confirmedByAutoCAD?: boolean;
+    syncedFrom?: string;
+  }> {
     const res = await fetch(this.url('/api/sync'), {
       method: 'POST',
       headers: this.headers(),
     });
-    if (!res.ok) throw new Error('Full synchronization failed.');
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || 'Full synchronization failed.');
+    }
     if (data.schemaVersion === '1.0') {
-      return { plan: data as PlanDocument };
+      return { plan: data as PlanDocument, confirmedByAutoCAD: true, syncedFrom: 'LIVE_AUTOCAD' };
     }
     return data;
   }
 
-  async setSafetyMode(mode: SyncMode): Promise<{ safetyMode: SyncMode; log: SyncLogEntry }> {
+  async setSafetyMode(mode: SyncMode): Promise<{
+    safetyMode: SyncMode;
+    autoCadSynced?: boolean;
+    autoCadMessage?: string;
+    log?: SyncLogEntry;
+  }> {
     const res = await fetch(this.url('/api/safety-mode'), {
       method: 'POST',
       headers: this.headers(),
       body: JSON.stringify({ mode }),
     });
-    if (!res.ok) throw new Error('Failed to update safety mode.');
-    return res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Failed to update safety mode.');
+    return data;
   }
 
-  async zoomZoneInAutoCAD(uuid: string): Promise<{ ok: boolean; log?: SyncLogEntry }> {
+  async zoomZoneInAutoCAD(uuid: string): Promise<{
+    ok: boolean;
+    confirmedByAutoCAD?: boolean;
+    error?: string;
+    log?: SyncLogEntry;
+  }> {
     const res = await fetch(this.url(`/api/zoom/${encodeURIComponent(uuid)}`), {
       method: 'POST',
       headers: this.headers(),
     });
-    if (!res.ok) throw new Error('Failed to zoom to zone in AutoCAD.');
-    return res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Failed to zoom to zone in AutoCAD.');
+    return data;
   }
 
-  async selectZoneInAutoCAD(uuid: string): Promise<{ ok: boolean; log?: SyncLogEntry }> {
+  async selectZoneInAutoCAD(uuid: string): Promise<{
+    ok: boolean;
+    confirmedByAutoCAD?: boolean;
+    error?: string;
+    log?: SyncLogEntry;
+  }> {
     const res = await fetch(this.url(`/api/select/${encodeURIComponent(uuid)}`), {
       method: 'POST',
       headers: this.headers(),
     });
-    if (!res.ok) throw new Error('Failed to select zone in AutoCAD.');
-    return res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Failed to select zone in AutoCAD.');
+    return data;
   }
 
   async patchZoneMetadata(
@@ -187,7 +232,13 @@ export class BridgeApiClient {
     expectedRevision: number,
     forceOverwrite = false,
     appOnly = false
-  ): Promise<{ zone: ZoneEntity; documentRevision?: number; log?: SyncLogEntry }> {
+  ): Promise<{
+    zone: ZoneEntity;
+    documentRevision?: number;
+    confirmedByAutoCAD?: boolean;
+    syncState?: 'SYNCED' | 'APP_ONLY';
+    log?: SyncLogEntry;
+  }> {
     const res = await fetch(this.url(`/api/zones/${encodeURIComponent(uuid)}/metadata`), {
       method: 'PATCH',
       headers: this.headers(),
@@ -304,14 +355,15 @@ export class BridgeApiClient {
     progressDelta: number,
     status?: ZoneStatus,
     observationNote?: string
-  ): Promise<{ zone: ZoneEntity; documentRevision: number; log: SyncLogEntry }> {
+  ): Promise<{ zone: ZoneEntity; documentRevision: number; simulated?: boolean; log: SyncLogEntry }> {
     const res = await fetch(this.url('/api/cad-event/modify'), {
       method: 'POST',
       headers: this.headers(),
       body: JSON.stringify({ uuid, progressDelta, status, observationNote }),
     });
-    if (!res.ok) throw new Error('Failed to trigger CAD modification event.');
-    return res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Failed to trigger simulated CAD event.');
+    return data;
   }
 
   async getSyncLog(): Promise<SyncLogEntry[]> {

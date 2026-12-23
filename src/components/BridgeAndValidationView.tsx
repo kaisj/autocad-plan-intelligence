@@ -20,7 +20,7 @@ import {
   runGeometryValidationSuite,
 } from '../cad/geometryValidator';
 import { t, type AppLanguage } from '../i18n/translations';
-import { bridgeApi, type BridgeDeployStatus } from '../services/bridgeClient';
+import { bridgeApi, type BridgeDeployStatus, type SyncStatusResponse } from '../services/bridgeClient';
 import type { PlanDocument, VisualPreferences } from '../types/cad';
 import {
   exportDetectionReportJson,
@@ -112,6 +112,8 @@ export function BridgeAndValidationView({
   const [selectionCsText, setSelectionCsText] = useState<string>('');
   const [artifactTab, setArtifactTab] = useState<'snapshot' | 'schema' | 'csharp'>('schema');
   const [deployStatus, setDeployStatus] = useState<BridgeDeployStatus | null>(null);
+  const [syncStatus, setSyncStatus] = useState<SyncStatusResponse | null>(null);
+  const [demoEventError, setDemoEventError] = useState<string | null>(null);
   const [autoStartOpt, setAutoStartOpt] = useState(true);
   const [deployingBridge, setDeployingBridge] = useState(false);
   const [deployOutput, setDeployOutput] = useState<string | null>(null);
@@ -119,8 +121,12 @@ export function BridgeAndValidationView({
 
   const refreshDeployStatus = async () => {
     try {
-      const s = await bridgeApi.getBridgeDeployStatus();
+      const [s, live] = await Promise.all([
+        bridgeApi.getBridgeDeployStatus(),
+        bridgeApi.getSyncStatus().catch(() => null),
+      ]);
       setDeployStatus(s);
+      setSyncStatus(live);
       return s;
     } catch {
       return null;
@@ -341,9 +347,26 @@ export function BridgeAndValidationView({
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 {lang === 'fr' ? 'Transport Bridge & Synchro temps réel' : 'Bridge Transport & Live Sync'}
               </h2>
-              <span className="text-xs font-mono text-slate-500">
-                Active: {bridgeMode}
-              </span>
+              <div className="text-right">
+                <span className="text-xs font-mono text-slate-500 block">
+                  Active: {bridgeMode}
+                </span>
+                {syncStatus && (
+                  <span
+                    className={`text-[11px] font-mono ${
+                      syncStatus.bridgeReachable
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                    }`}
+                  >
+                    {syncStatus.bridgeReachable
+                      ? `AutoCAD OK · ${syncStatus.autoCadSafetyMode ?? syncStatus.safetyMode}`
+                      : lang === 'fr'
+                        ? 'AutoCAD déconnecté (App DB)'
+                        : 'AutoCAD offline (App DB)'}
+                  </span>
+                )}
+              </div>
             </div>
 
             <div className="flex flex-wrap gap-2">
@@ -535,10 +558,17 @@ export function BridgeAndValidationView({
             </div>
 
             <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
-              <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                {lang === 'fr'
-                  ? 'Test événement temps réel AutoCAD → React'
-                  : 'Test Live AutoCAD → React WebSocket Push'}
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {lang === 'fr'
+                    ? '[DÉMO] Simulation push CAD → React (non réel)'
+                    : '[DEMO] Simulated CAD → React Push (non-live)'}
+                </div>
+                {plan.document.sourceType === 'LIVE_AUTOCAD' && (
+                  <span className="text-[10px] font-mono text-amber-600 dark:text-amber-400">
+                    {lang === 'fr' ? 'Désactivé sur DWG réel' : 'Disabled on live DWG'}
+                  </span>
+                )}
               </div>
               <div className="flex items-center gap-2">
                 <select
@@ -554,13 +584,27 @@ export function BridgeAndValidationView({
                 </select>
                 <button
                   type="button"
-                  disabled={!selectedTestZoneUuid || bridgeMode === 'offline'}
-                  onClick={() => onTriggerExternalCadEvent(selectedTestZoneUuid)}
-                  className="px-3 py-1.5 rounded text-xs font-medium bg-sky-600 text-white hover:bg-sky-500 disabled:opacity-40 whitespace-nowrap cursor-pointer"
+                  disabled={
+                    !selectedTestZoneUuid ||
+                    bridgeMode === 'offline' ||
+                    plan.document.sourceType === 'LIVE_AUTOCAD'
+                  }
+                  onClick={async () => {
+                    setDemoEventError(null);
+                    try {
+                      await onTriggerExternalCadEvent(selectedTestZoneUuid);
+                    } catch (err) {
+                      setDemoEventError((err as Error).message);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded text-xs font-medium bg-amber-600 text-white hover:bg-amber-500 disabled:opacity-40 whitespace-nowrap cursor-pointer"
                 >
-                  +10% CAD Push
+                  {lang === 'fr' ? '[DÉMO] +10% Push' : '[DEMO] +10% Push'}
                 </button>
               </div>
+              {demoEventError && (
+                <p className="text-[11px] text-red-600 dark:text-red-400">{demoEventError}</p>
+              )}
             </div>
           </div>
 
@@ -786,7 +830,7 @@ export function BridgeAndValidationView({
                 {lang === 'fr' ? 'Commandes AutoCAD .NET incluses' : 'Included C# AutoCAD .NET Commands'}
               </div>
               <div className="font-mono text-[11px] leading-relaxed">
-                STARTDASHBOARD · STOPDASHBOARD · SYNCDASHBOARD · SELECTZONE · SHOWZONE · EXPORTPLANJSON · EXPORTPLANJSONTO · EXPORTSELECTEDJSON · DASHSTATUS · VALIDATEDASH
+                STARTDASHBOARD · STOPDASHBOARD · SYNCDASHBOARD · DASHSAFETYMODE · SELECTZONE · SHOWZONE · EXPORTPLANJSON · EXPORTPLANJSONTO · EXPORTSELECTEDJSON · DASHSTATUS · VALIDATEDASH
               </div>
             </div>
           </div>

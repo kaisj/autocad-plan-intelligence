@@ -187,6 +187,7 @@ export interface ZoneEntity {
   fingerprint: string;
   updatedAt: string;
   updatedBy: 'AutoCAD' | 'Dashboard' | 'Import';
+  syncState?: 'SYNCED' | 'PENDING' | 'CONFLICT' | 'APP_ONLY' | 'DEMO';
 }
 
 export interface LotEntity {

@@ -252,17 +252,45 @@ export default function App() {
   const handleFullSync = async () => {
     if (bridgeMode === 'offline') return;
     setIsSyncing(true);
+    setSaveFeedback(null);
     try {
-      const { plan: nextPlan } = await bridgeApi.triggerFullSync();
-      setPlan(nextPlan);
+      const res = await bridgeApi.triggerFullSync();
+      if (res.plan) {
+        setPlan(res.plan);
+      }
+      setSaveFeedback(
+        res.confirmedByAutoCAD
+          ? prefs.language === 'fr'
+            ? `Plan relu depuis AutoCAD (Rev ${res.plan?.document.revision ?? plan.document.revision}).`
+            : `Re-read live plan from AutoCAD (Rev ${res.plan?.document.revision ?? plan.document.revision}).`
+          : null
+      );
+    } catch (err) {
+      setSaveFeedback((err as Error).message);
     } finally {
       setIsSyncing(false);
     }
   };
 
   const handleSafetyModeChange = async (mode: SyncMode) => {
-    if (bridgeMode === 'workspace') {
-      await bridgeApi.setSafetyMode(mode);
+    setSaveFeedback(null);
+    if (bridgeMode === 'workspace' || bridgeMode === 'local-autocad') {
+      try {
+        const res = await bridgeApi.setSafetyMode(mode);
+        setSafetyMode(res.safetyMode);
+        setSaveFeedback(
+          res.autoCadSynced
+            ? prefs.language === 'fr'
+              ? `Mode ${res.safetyMode} confirmé par AutoCAD.`
+              : `Safety mode ${res.safetyMode} confirmed by AutoCAD.`
+            : prefs.language === 'fr'
+              ? `Mode ${res.safetyMode} actif en local (AutoCAD non connecté).`
+              : `Safety mode ${res.safetyMode} set locally (AutoCAD not connected).`
+        );
+      } catch (err) {
+        setSaveFeedback((err as Error).message);
+      }
+      return;
     }
     setSafetyMode(mode);
   };
@@ -339,13 +367,13 @@ export default function App() {
         zones: prev.zones.map((z) => (z.uuid === uuid ? res.zone : z)),
       }));
       setSaveFeedback(
-        appOnly
+        appOnly || !res.confirmedByAutoCAD
           ? prefs.language === 'fr'
-            ? `Enregistré en base applicative (Rev ${res.zone.revision}).`
-            : `Saved to App DB (Rev ${res.zone.revision}).`
+            ? `Enregistré en base applicative uniquement (Rev ${res.zone.revision}).`
+            : `Saved to App DB only (Rev ${res.zone.revision}).`
           : prefs.language === 'fr'
-            ? `Synchronisé vers AutoCAD (Rev ${res.zone.revision}).`
-            : `Committed Rev ${res.zone.revision} to bridge.`
+            ? `Confirmé et écrit dans AutoCAD (Rev ${res.zone.revision}).`
+            : `Confirmed & written to AutoCAD XRecord (Rev ${res.zone.revision}).`
       );
     } catch (err) {
       if (err instanceof ConflictError) {
@@ -598,6 +626,19 @@ export default function App() {
         onOpenCustomizer={() => setCustomizerOpen(true)}
       />
 
+      {saveFeedback && (activeTab !== 'plan' || selectedZones.length !== 1) && (
+        <div className="px-4 py-1.5 bg-sky-50 dark:bg-sky-950/50 border-b border-sky-200 dark:border-sky-900 flex items-center justify-between gap-3 text-xs text-sky-800 dark:text-sky-200">
+          <span className="truncate">{saveFeedback}</span>
+          <button
+            type="button"
+            onClick={() => setSaveFeedback(null)}
+            className="text-sky-600 dark:text-sky-400 hover:underline shrink-0 cursor-pointer"
+          >
+            {prefs.language === 'fr' ? 'Fermer' : 'Dismiss'}
+          </button>
+        </div>
+      )}
+
       {activeTab === 'plan' && (
         <div className="flex-1 flex min-h-0 overflow-hidden">
           <LayerAndFilterSidebar
@@ -667,14 +708,34 @@ export default function App() {
             selectedZones={selectedZones}
             safetyMode={safetyMode}
             onZoomInAutoCAD={(uuid) => {
-              if (bridgeMode !== 'offline') {
-                bridgeApi.zoomZoneInAutoCAD(uuid).catch(() => {});
-              }
+              if (bridgeMode === 'offline') return;
+              bridgeApi
+                .zoomZoneInAutoCAD(uuid)
+                .then((res) => {
+                  setSaveFeedback(
+                    res.confirmedByAutoCAD
+                      ? prefs.language === 'fr'
+                        ? 'Zoom confirmé dans AutoCAD.'
+                        : 'Zoom confirmed in AutoCAD.'
+                      : res.error || (prefs.language === 'fr' ? 'AutoCAD non connecté.' : 'AutoCAD not connected.')
+                  );
+                })
+                .catch((err) => setSaveFeedback((err as Error).message));
             }}
             onSelectInAutoCAD={(uuid) => {
-              if (bridgeMode !== 'offline') {
-                bridgeApi.selectZoneInAutoCAD(uuid).catch(() => {});
-              }
+              if (bridgeMode === 'offline') return;
+              bridgeApi
+                .selectZoneInAutoCAD(uuid)
+                .then((res) => {
+                  setSaveFeedback(
+                    res.confirmedByAutoCAD
+                      ? prefs.language === 'fr'
+                        ? 'Sélection confirmée dans AutoCAD.'
+                        : 'Selection confirmed in AutoCAD.'
+                      : res.error || (prefs.language === 'fr' ? 'AutoCAD non connecté.' : 'AutoCAD not connected.')
+                  );
+                })
+                .catch((err) => setSaveFeedback((err as Error).message));
             }}
             onSaveMetadata={(uuid, meta, rev, appOnly) =>
               handleSaveMetadata(uuid, meta, rev, false, appOnly)
@@ -757,7 +818,12 @@ export default function App() {
             URL.revokeObjectURL(url);
           }}
           onTriggerExternalCadEvent={async (uuid) => {
-            await bridgeApi.triggerExternalCadEdit(uuid, 10);
+            try {
+              await bridgeApi.triggerExternalCadEdit(uuid, 10);
+            } catch (err) {
+              setSaveFeedback((err as Error).message);
+              throw err;
+            }
           }}
           onOpenPrintPdf={() => setPrintPdfOpen(true)}
         />

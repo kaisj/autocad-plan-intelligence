@@ -71,6 +71,167 @@ function getActivePlan(): PlanDocument {
   return plan;
 }
 
+interface LocalBridgeSession {
+  url: string;
+  token: string;
+  dwg?: string;
+  pid?: number;
+  updatedAt?: string;
+}
+
+function validateLoopbackBridgeUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== '127.0.0.1' && host !== 'localhost') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function readLocalBridgeSession(): LocalBridgeSession | null {
+  if (process.platform !== 'win32') return null;
+  const localAppData = process.env.LOCALAPPDATA || '';
+  if (!localAppData) return null;
+  const sessionFile = path.join(localAppData, 'KjlPlanIntelligence', 'bridge-session.json');
+  if (!fs.existsSync(sessionFile)) return null;
+  try {
+    const raw = fs.readFileSync(sessionFile, 'utf-8').replace(/^\uFEFF/, '').trim();
+    const parsed = JSON.parse(raw) as Partial<LocalBridgeSession>;
+    if (!parsed.url || !parsed.token) return null;
+    const safeOrigin = validateLoopbackBridgeUrl(parsed.url);
+    if (!safeOrigin) return null;
+    return {
+      url: safeOrigin,
+      token: parsed.token,
+      dwg: parsed.dwg,
+      pid: parsed.pid,
+      updatedAt: parsed.updatedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function callLocalAutoCadBridge<T = Record<string, unknown>>(
+  method: 'GET' | 'POST' | 'PATCH',
+  apiPath: string,
+  body?: unknown,
+  timeoutMs = 15000
+): Promise<{
+  reachable: boolean;
+  status: number;
+  data: T | null;
+  error?: string;
+  session: LocalBridgeSession | null;
+}> {
+  const session = readLocalBridgeSession();
+  if (!session) {
+    return {
+      reachable: false,
+      status: 0,
+      data: null,
+      error:
+        process.platform !== 'win32'
+          ? 'Bridge AutoCAD local non disponible hors Windows.'
+          : 'Aucune session AutoCAD active détectée (lancez AutoCAD / STARTDASHBOARD).',
+      session: null,
+    };
+  }
+
+  const safeOrigin = validateLoopbackBridgeUrl(session.url);
+  if (!safeOrigin || !apiPath.startsWith('/api/')) {
+    return {
+      reachable: false,
+      status: 0,
+      data: null,
+      error: 'URL de session AutoCAD invalide (loopback 127.0.0.1 uniquement).',
+      session: null,
+    };
+  }
+
+  try {
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${session.token}`,
+    };
+    const init: RequestInit = {
+      method,
+      headers,
+      signal: AbortSignal.timeout(timeoutMs),
+    };
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(body);
+    }
+
+    const res = await fetch(`${safeOrigin}${apiPath}`, init);
+    const rawText = (await res.text()).replace(/^\uFEFF/, '').trim();
+    let parsed: T | null = null;
+    if (rawText) {
+      try {
+        parsed = JSON.parse(rawText) as T;
+      } catch {
+        parsed = null;
+      }
+    }
+
+    return {
+      reachable: true,
+      status: res.status,
+      data: parsed,
+      error: res.ok
+        ? undefined
+        : ((parsed as Record<string, unknown> | null)?.error as string | undefined) ||
+          ((parsed as Record<string, unknown> | null)?.message as string | undefined) ||
+          `AutoCAD Bridge HTTP ${res.status}`,
+      session,
+    };
+  } catch (err) {
+    return {
+      reachable: false,
+      status: 0,
+      data: null,
+      error: `Impossible de contacter le Bridge AutoCAD (${safeOrigin}): ${(err as Error).message}`,
+      session,
+    };
+  }
+}
+
+function mergeWithExistingAppState(incoming: PlanDocument, existing: PlanDocument | undefined): PlanDocument {
+  if (!existing) return incoming;
+  const existingByUuid = new Map(existing.zones.map((z) => [z.uuid, z]));
+  const existingByHandle = new Map(existing.zones.map((z) => [z.handle, z]));
+
+  if (existing.lots && existing.lots.length > 0 && (!incoming.lots || incoming.lots.length <= 1)) {
+    incoming.lots = existing.lots;
+  }
+  if (existing.rules && existing.rules.length > 0 && (!incoming.rules || incoming.rules.length === 0)) {
+    incoming.rules = existing.rules;
+  }
+
+  for (const z of incoming.zones) {
+    const prev = existingByUuid.get(z.uuid) ?? existingByHandle.get(z.handle);
+    if (!prev) {
+      z.syncState = 'SYNCED';
+      continue;
+    }
+    if (prev.validationStatus) z.validationStatus = prev.validationStatus;
+    if (prev.history && prev.history.length > 0) z.history = prev.history;
+    if (prev.metadata.lotId && (!z.metadata.lotId || z.metadata.lotId === 'lot-unassigned')) {
+      z.metadata.lotId = prev.metadata.lotId;
+      z.metadata.lot = prev.metadata.lot;
+    }
+    if (prev.metadata.customColor && !z.metadata.customColor) {
+      z.metadata.customColor = prev.metadata.customColor;
+    }
+    z.syncState = 'SYNCED';
+  }
+  return incoming;
+}
+
 function refreshAnomalies(plan: PlanDocument) {
   const map = detectPlanAnomalies(plan.zones, plan.layers);
   for (const z of plan.zones) {
@@ -702,76 +863,199 @@ async function startServer() {
     res.json({ zone, plan, log });
   });
 
-  app.post('/api/sync', requireBearerAuth, (_req, res) => {
+  app.get('/api/sync-status', requireBearerAuth, async (_req, res) => {
+    const state = store.getState();
     const plan = getActivePlan();
-    plan.document.revision += 1;
-    plan.document.extractedAt = new Date().toISOString();
-    refreshAnomalies(plan);
-    const log = appendLog({
-      direction: 'AutoCAD → React',
-      action: 'FULL_SYNC',
-      status: 'SUCCESS',
-      details: `Full plan re-synchronized (${plan.zones.length} zones, Rev ${plan.document.revision}).`,
+    const bridge = await callLocalAutoCadBridge<{
+      bridgeActive?: boolean;
+      activeDocument?: string | null;
+      documentId?: string | null;
+      documentRevision?: number;
+      safetyMode?: SyncMode;
+      lastSyncedAt?: string | null;
+      zoneCount?: number;
+    }>('GET', '/api/sync-status', undefined, 1500);
+
+    res.json({
+      bridgeReachable: bridge.reachable && bridge.status === 200,
+      autoCadActiveDocument: bridge.data?.activeDocument ?? null,
+      autoCadDocumentId: bridge.data?.documentId ?? null,
+      autoCadSafetyMode: bridge.data?.safetyMode ?? null,
+      autoCadRevision: bridge.data?.documentRevision ?? null,
+      autoCadLastSyncedAt: bridge.data?.lastSyncedAt ?? null,
+      safetyMode: state.safetyMode,
+      activeDocumentId: plan.document.id,
+      activeDocumentName: plan.document.name,
+      documentRevision: plan.document.revision,
+      sourceType: plan.document.sourceType,
     });
-    broadcast('plan:updated', { plan, log });
-    res.json({ plan, log });
   });
 
-  app.post('/api/safety-mode', requireBearerAuth, (req, res) => {
+  app.post('/api/sync', requireBearerAuth, async (_req, res) => {
+    const state = store.getState();
+    const currentPlan = getActivePlan();
+    const bridge = await callLocalAutoCadBridge<Partial<PlanDocument>>('POST', '/api/sync', undefined, 30000);
+
+    if (bridge.reachable && bridge.status === 200 && bridge.data && Array.isArray(bridge.data.zones)) {
+      const normalized = normalizeImportedPlan(bridge.data, 'LIVE_AUTOCAD');
+      const merged = mergeWithExistingAppState(normalized, state.documents[normalized.document.id] ?? currentPlan);
+      state.documents[merged.document.id] = merged;
+      state.activeDocumentId = merged.document.id;
+      const log = appendLog({
+        direction: 'AutoCAD → React',
+        action: 'FULL_SYNC_AUTOCAD',
+        status: 'SUCCESS',
+        details: `Re-read live AutoCAD drawing ${merged.document.name} (${merged.zones.length} zones, Rev ${merged.document.revision}).`,
+      });
+      broadcast('plan:updated', { plan: merged, log });
+      res.json({ plan: merged, log, confirmedByAutoCAD: true, syncedFrom: 'LIVE_AUTOCAD' });
+      return;
+    }
+
+    // Never simulate a fake revision bump when AutoCAD is not reachable
+    const log = appendLog({
+      direction: 'System',
+      action: 'SYNC_NO_AUTOCAD_SOURCE',
+      status: 'REJECTED',
+      details: bridge.error || 'Aucune session AutoCAD active pour relire le fichier source.',
+    });
+    res.status(422).json({
+      error:
+        bridge.error ||
+        'Aucune session AutoCAD active connectée : impossible de relire le fichier source. Ouvrez AutoCAD (STARTDASHBOARD) ou réimportez le fichier .DWG/.DXF.',
+      confirmedByAutoCAD: false,
+      sourceUnavailable: true,
+      log,
+    });
+  });
+
+  app.post('/api/safety-mode', requireBearerAuth, async (req, res) => {
     const state = store.getState();
     const { mode } = req.body as { mode?: SyncMode };
     if (!mode || !VALID_MODES.has(mode)) {
       res.status(400).json({ error: 'Invalid synchronization safety mode.' });
       return;
     }
+
     state.safetyMode = mode;
+    const bridge = await callLocalAutoCadBridge<{ safetyMode?: string; confirmedByAutoCAD?: boolean }>(
+      'POST',
+      '/api/safety-mode',
+      { mode },
+      4000
+    );
+    const autoCadSynced = bridge.reachable && bridge.status === 200 && Boolean(bridge.data?.confirmedByAutoCAD);
+
     const log = appendLog({
-      direction: 'System',
-      action: 'SAFETY_MODE_CHANGED',
-      status: 'INFO',
-      details: `Bridge synchronization mode set to ${mode}.`,
+      direction: autoCadSynced ? 'React → AutoCAD' : 'System',
+      action: autoCadSynced ? 'SAFETY_MODE_SYNCED_AUTOCAD' : 'SAFETY_MODE_LOCAL_ONLY',
+      status: autoCadSynced ? 'SUCCESS' : 'INFO',
+      details: autoCadSynced
+        ? `Safety mode propagated and confirmed by AutoCAD: ${mode}.`
+        : `Safety mode set locally to ${mode} (AutoCAD bridge not connected).`,
     });
-    broadcast('safety:changed', { safetyMode: mode, log });
-    res.json({ safetyMode: mode, log });
+    broadcast('safety:changed', { safetyMode: mode, autoCadSynced, log });
+    res.json({
+      safetyMode: mode,
+      autoCadSynced,
+      autoCadMessage: autoCadSynced ? 'Confirmed by AutoCAD Bridge.' : bridge.error,
+      log,
+    });
   });
 
-  app.post('/api/zoom/:uuid', requireBearerAuth, (req, res) => {
+  app.post('/api/zoom/:uuid', requireBearerAuth, async (req, res) => {
     const zone = getActivePlan().zones.find((z) => z.uuid === req.params.uuid);
     if (!zone) {
       res.status(404).json({ error: 'Zone not found.' });
       return;
     }
+    const bridge = await callLocalAutoCadBridge<{ ok?: boolean; confirmedByAutoCAD?: boolean }>(
+      'POST',
+      `/api/zoom/${encodeURIComponent(zone.uuid)}`,
+      undefined,
+      6000
+    );
+    const confirmed = bridge.reachable && bridge.status === 200 && Boolean(bridge.data?.confirmedByAutoCAD);
+
     const log = appendLog({
       direction: 'React → AutoCAD',
-      action: 'SHOWZONE',
+      action: confirmed ? 'SHOWZONE_CONFIRMED' : 'SHOWZONE_UNAVAILABLE',
       entityHandle: zone.handle,
       zoneCode: zone.code,
-      status: 'SUCCESS',
-      details: `Dispatched AutoCAD SHOWZONE viewport focus to Handle ${zone.handle} (${zone.code}).`,
+      status: confirmed ? 'SUCCESS' : 'REJECTED',
+      details: confirmed
+        ? `AutoCAD confirmed SHOWZONE focus on Handle ${zone.handle} (${zone.code}).`
+        : `SHOWZONE could not reach AutoCAD for Handle ${zone.handle}: ${bridge.error || 'entity not found'}.`,
     });
-    broadcast('cad:command', { command: 'SHOWZONE', uuid: zone.uuid, handle: zone.handle, log });
-    res.json({ ok: true, uuid: zone.uuid, handle: zone.handle, log });
+    broadcast('cad:command', {
+      command: 'SHOWZONE',
+      uuid: zone.uuid,
+      handle: zone.handle,
+      confirmedByAutoCAD: confirmed,
+      log,
+    });
+
+    if (!confirmed) {
+      res.status(bridge.reachable ? bridge.status || 404 : 503).json({
+        ok: false,
+        confirmedByAutoCAD: false,
+        uuid: zone.uuid,
+        handle: zone.handle,
+        error: bridge.error || `Zone ${zone.code} introuvable dans le DWG actif AutoCAD.`,
+        log,
+      });
+      return;
+    }
+    res.json({ ok: true, confirmedByAutoCAD: true, uuid: zone.uuid, handle: zone.handle, log });
   });
 
-  app.post('/api/select/:uuid', requireBearerAuth, (req, res) => {
+  app.post('/api/select/:uuid', requireBearerAuth, async (req, res) => {
     const zone = getActivePlan().zones.find((z) => z.uuid === req.params.uuid);
     if (!zone) {
       res.status(404).json({ error: 'Zone not found.' });
       return;
     }
+    const bridge = await callLocalAutoCadBridge<{ ok?: boolean; confirmedByAutoCAD?: boolean }>(
+      'POST',
+      `/api/select/${encodeURIComponent(zone.uuid)}`,
+      undefined,
+      6000
+    );
+    const confirmed = bridge.reachable && bridge.status === 200 && Boolean(bridge.data?.confirmedByAutoCAD);
+
     const log = appendLog({
       direction: 'React → AutoCAD',
-      action: 'SELECTZONE',
+      action: confirmed ? 'SELECTZONE_CONFIRMED' : 'SELECTZONE_UNAVAILABLE',
       entityHandle: zone.handle,
       zoneCode: zone.code,
-      status: 'SUCCESS',
-      details: `Dispatched AutoCAD SELECTZONE implied selection for Handle ${zone.handle} (${zone.code}).`,
+      status: confirmed ? 'SUCCESS' : 'REJECTED',
+      details: confirmed
+        ? `AutoCAD confirmed SELECTZONE on Handle ${zone.handle} (${zone.code}).`
+        : `SELECTZONE could not reach AutoCAD for Handle ${zone.handle}: ${bridge.error || 'entity not found'}.`,
     });
-    broadcast('cad:command', { command: 'SELECTZONE', uuid: zone.uuid, handle: zone.handle, log });
-    res.json({ ok: true, uuid: zone.uuid, handle: zone.handle, log });
+    broadcast('cad:command', {
+      command: 'SELECTZONE',
+      uuid: zone.uuid,
+      handle: zone.handle,
+      confirmedByAutoCAD: confirmed,
+      log,
+    });
+
+    if (!confirmed) {
+      res.status(bridge.reachable ? bridge.status || 404 : 503).json({
+        ok: false,
+        confirmedByAutoCAD: false,
+        uuid: zone.uuid,
+        handle: zone.handle,
+        error: bridge.error || `Zone ${zone.code} introuvable dans le DWG actif AutoCAD.`,
+        log,
+      });
+      return;
+    }
+    res.json({ ok: true, confirmedByAutoCAD: true, uuid: zone.uuid, handle: zone.handle, log });
   });
 
-  app.patch('/api/zones/:uuid/metadata', requireBearerAuth, (req, res) => {
+  app.patch('/api/zones/:uuid/metadata', requireBearerAuth, async (req, res) => {
     const state = store.getState();
     const plan = getActivePlan();
     const zone = plan.zones.find((z) => z.uuid === req.params.uuid);
@@ -787,46 +1071,8 @@ async function startServer() {
       appOnly?: boolean;
     };
 
-    // Application tracking fields (progress, status, lot, observations) can be saved in App DB
-    // even in READ_ONLY mode if appOnly=true; writing back to AutoCAD DWG requires CONTROLLED_SYNC+
-    if (state.safetyMode === 'READ_ONLY' && !appOnly) {
-      const log = appendLog({
-        direction: 'React → AutoCAD',
-        action: 'WRITE_BLOCKED_READ_ONLY',
-        status: 'REJECTED',
-        details: `DWG write blocked for ${zone.code}: bridge is in READ_ONLY mode.`,
-      });
-      res.status(403).json({
-        error: 'Bridge is in READ_ONLY mode. Switch to CONTROLLED_SYNC to write to AutoCAD, or save to App DB only.',
-        log,
-      });
-      return;
-    }
-
     if (!metadata || typeof metadata !== 'object') {
       res.status(400).json({ error: 'Invalid metadata payload.' });
-      return;
-    }
-
-    if (
-      typeof expectedRevision === 'number' &&
-      !forceOverwrite &&
-      zone.revision !== expectedRevision
-    ) {
-      const log = appendLog({
-        direction: 'Conflict',
-        action: 'REVISION_CONFLICT',
-        entityHandle: zone.handle,
-        zoneCode: zone.code,
-        status: 'CONFLICT',
-        details: `Conflict on ${zone.code} (${zone.handle}): dashboard expected rev ${expectedRevision}, bridge holds rev ${zone.revision}.`,
-      });
-      res.status(409).json({
-        error: `Revision conflict: expected rev ${expectedRevision}, active drawing has rev ${zone.revision}.`,
-        serverRevision: zone.revision,
-        serverMetadata: zone.metadata,
-        log,
-      });
       return;
     }
 
@@ -845,13 +1091,7 @@ async function startServer() {
       return;
     }
 
-    pushZoneHistory(zone, 'progress', `${zone.metadata.progress}%`, `${nextProgress}%`, 'Dashboard');
-    pushZoneHistory(zone, 'status', zone.metadata.status, nextStatus, 'Dashboard');
-    if (metadata.lot && metadata.lot !== zone.metadata.lot) {
-      pushZoneHistory(zone, 'lot', zone.metadata.lot, metadata.lot, 'Dashboard');
-    }
-
-    const updatedMeta: ZoneMetadata = {
+    const candidateMeta: ZoneMetadata = {
       ...zone.metadata,
       code: typeof metadata.code === 'string' && metadata.code.trim() ? metadata.code.trim() : zone.metadata.code,
       name: typeof metadata.name === 'string' && metadata.name.trim() ? metadata.name.trim() : zone.metadata.name,
@@ -870,37 +1110,221 @@ async function startServer() {
       uuid: zone.uuid,
     };
 
-    zone.metadata = updatedMeta;
-    zone.code = updatedMeta.code;
-    zone.name = updatedMeta.name;
-    zone.revision += 1;
-    zone.updatedAt = new Date().toISOString();
+    // Path A: App-DB-only tracking save (explicitly allowed even in READ_ONLY mode)
+    if (appOnly) {
+      if (
+        typeof expectedRevision === 'number' &&
+        !forceOverwrite &&
+        zone.revision !== expectedRevision
+      ) {
+        const log = appendLog({
+          direction: 'Conflict',
+          action: 'REVISION_CONFLICT',
+          entityHandle: zone.handle,
+          zoneCode: zone.code,
+          status: 'CONFLICT',
+          details: `App DB conflict on ${zone.code} (${zone.handle}): expected rev ${expectedRevision}, store holds rev ${zone.revision}.`,
+        });
+        res.status(409).json({
+          error: `Revision conflict: expected rev ${expectedRevision}, App DB has rev ${zone.revision}.`,
+          serverRevision: zone.revision,
+          serverMetadata: zone.metadata,
+          confirmedByAutoCAD: false,
+          log,
+        });
+        return;
+      }
+
+      pushZoneHistory(zone, 'progress', `${zone.metadata.progress}%`, `${nextProgress}%`, 'Dashboard');
+      pushZoneHistory(zone, 'status', zone.metadata.status, nextStatus, 'Dashboard');
+      if (metadata.lot && metadata.lot !== zone.metadata.lot) {
+        pushZoneHistory(zone, 'lot', zone.metadata.lot, metadata.lot, 'Dashboard');
+      }
+
+      zone.metadata = candidateMeta;
+      zone.code = candidateMeta.code;
+      zone.name = candidateMeta.name;
+      zone.revision += 1;
+      zone.updatedAt = new Date().toISOString();
+      zone.updatedBy = 'Dashboard';
+      zone.syncState = 'APP_ONLY';
+      zone.fingerprint = computeFingerprint({ rawGeometry: zone.rawGeometry, metadata: candidateMeta });
+      plan.document.revision += 1;
+      refreshAnomalies(plan);
+
+      const log = appendLog({
+        direction: 'System',
+        action: 'APP_TRACKING_SAVED',
+        entityHandle: zone.handle,
+        zoneCode: zone.code,
+        status: 'SUCCESS',
+        details: `Saved ${zone.code} (${zone.handle}) to App DB only -> ${candidateMeta.status} (${candidateMeta.progress}%) [Rev ${zone.revision}].`,
+      });
+
+      broadcast('zone:updated', { zone, documentRevision: plan.document.revision, confirmedByAutoCAD: false, log });
+      res.json({
+        zone,
+        documentRevision: plan.document.revision,
+        confirmedByAutoCAD: false,
+        syncState: 'APP_ONLY',
+        log,
+      });
+      return;
+    }
+
+    // Path B: REAL React → AutoCAD Extension Dictionary write
+    if (state.safetyMode === 'READ_ONLY') {
+      const log = appendLog({
+        direction: 'React → AutoCAD',
+        action: 'WRITE_BLOCKED_READ_ONLY',
+        status: 'REJECTED',
+        details: `DWG write blocked for ${zone.code}: bridge is in READ_ONLY mode.`,
+      });
+      res.status(403).json({
+        error: 'Bridge is in READ_ONLY mode. Switch to CONTROLLED_SYNC to write to AutoCAD, or save to App DB only.',
+        confirmedByAutoCAD: false,
+        log,
+      });
+      return;
+    }
+
+    const bridge = await callLocalAutoCadBridge<{
+      confirmedByAutoCAD?: boolean;
+      documentRevision?: number;
+      fingerprint?: string;
+      serverRevision?: number;
+      serverMetadata?: ZoneMetadata;
+      zone?: Partial<PlanDocument['zones'][number]>;
+      error?: string;
+      message?: string;
+    }>(
+      'PATCH',
+      `/api/zones/${encodeURIComponent(zone.uuid)}/metadata`,
+      {
+        metadata: candidateMeta,
+        expectedRevision: typeof expectedRevision === 'number' ? expectedRevision : zone.revision,
+        forceOverwrite: Boolean(forceOverwrite),
+      },
+      15000
+    );
+
+    if (!bridge.reachable) {
+      const log = appendLog({
+        direction: 'React → AutoCAD',
+        action: 'AUTOCAD_BRIDGE_UNREACHABLE',
+        entityHandle: zone.handle,
+        zoneCode: zone.code,
+        status: 'REJECTED',
+        details: `Cannot write ${zone.code} to AutoCAD DWG: ${bridge.error}`,
+      });
+      res.status(503).json({
+        error: `${bridge.error} Utilisez "Enregistrer (App DB)" pour conserver localement sans écrire dans le DWG.`,
+        confirmedByAutoCAD: false,
+        log,
+      });
+      return;
+    }
+
+    if (bridge.status === 409) {
+      const log = appendLog({
+        direction: 'Conflict',
+        action: 'REVISION_CONFLICT',
+        entityHandle: zone.handle,
+        zoneCode: zone.code,
+        status: 'CONFLICT',
+        details: `AutoCAD 409 conflict on ${zone.code} (${zone.handle}): expected rev ${expectedRevision}, AutoCAD XRecord holds rev ${bridge.data?.serverRevision ?? '?'}.`,
+      });
+      res.status(409).json({
+        error: bridge.data?.error || bridge.error || 'AutoCAD revision conflict detected.',
+        serverRevision: bridge.data?.serverRevision ?? zone.revision,
+        serverMetadata: bridge.data?.serverMetadata ?? zone.metadata,
+        confirmedByAutoCAD: false,
+        log,
+      });
+      return;
+    }
+
+    if (bridge.status !== 200 || !bridge.data?.confirmedByAutoCAD) {
+      const log = appendLog({
+        direction: 'React → AutoCAD',
+        action: 'AUTOCAD_WRITE_REJECTED',
+        entityHandle: zone.handle,
+        zoneCode: zone.code,
+        status: 'REJECTED',
+        details: `AutoCAD rejected write for ${zone.code} (${bridge.status}): ${bridge.error}`,
+      });
+      res.status(bridge.status || 502).json({
+        error: bridge.error || 'AutoCAD did not confirm the XRecord commit.',
+        confirmedByAutoCAD: false,
+        log,
+      });
+      return;
+    }
+
+    // Confirmed by AutoCAD transaction commit (tr.Commit())
+    const committedZone = bridge.data.zone;
+    const nextRev = committedZone?.revision ?? zone.revision + 1;
+    const nextDocRev = bridge.data.documentRevision ?? plan.document.revision + 1;
+
+    pushZoneHistory(zone, 'progress', `${zone.metadata.progress}%`, `${nextProgress}%`, 'Dashboard');
+    pushZoneHistory(zone, 'status', zone.metadata.status, nextStatus, 'Dashboard');
+    if (metadata.lot && metadata.lot !== zone.metadata.lot) {
+      pushZoneHistory(zone, 'lot', zone.metadata.lot, metadata.lot, 'Dashboard');
+    }
+
+    zone.metadata = {
+      ...candidateMeta,
+      ...(committedZone?.metadata ?? {}),
+    };
+    zone.code = zone.metadata.code;
+    zone.name = zone.metadata.name;
+    zone.revision = nextRev;
+    zone.fingerprint =
+      committedZone?.fingerprint ||
+      bridge.data.fingerprint ||
+      computeFingerprint({ rawGeometry: zone.rawGeometry, metadata: zone.metadata });
+    zone.updatedAt = committedZone?.updatedAt || new Date().toISOString();
     zone.updatedBy = 'Dashboard';
-    zone.fingerprint = computeFingerprint({ rawGeometry: zone.rawGeometry, metadata: updatedMeta });
-    plan.document.revision += 1;
+    zone.syncState = 'SYNCED';
+    plan.document.revision = nextDocRev;
     refreshAnomalies(plan);
 
     const log = appendLog({
-      direction: appOnly ? 'System' : 'React → AutoCAD',
-      action: appOnly ? 'APP_TRACKING_SAVED' : 'METADATA_COMMITTED',
+      direction: 'React → AutoCAD',
+      action: 'AUTOCAD_METADATA_CONFIRMED',
       entityHandle: zone.handle,
       zoneCode: zone.code,
       status: 'SUCCESS',
-      details: `Updated ${zone.code} (${zone.handle}) -> ${updatedMeta.status} (${updatedMeta.progress}%) [Rev ${zone.revision}].`,
+      details: `Confirmed & committed in AutoCAD XRecord: ${zone.code} (${zone.handle}) -> ${zone.metadata.status} (${zone.metadata.progress}%) [Rev ${zone.revision}].`,
     });
 
-    broadcast('zone:updated', { zone, documentRevision: plan.document.revision, log });
-    res.json({ zone, documentRevision: plan.document.revision, log });
+    broadcast('zone:updated', { zone, documentRevision: nextDocRev, confirmedByAutoCAD: true, log });
+    res.json({
+      zone,
+      documentRevision: nextDocRev,
+      confirmedByAutoCAD: true,
+      syncState: 'SYNCED',
+      log,
+    });
   });
 
+  // Explicitly marked DEMO / SIMULATION endpoint — blocked on live AutoCAD drawings
   app.post('/api/cad-event/modify', requireBearerAuth, (req, res) => {
+    const plan = getActivePlan();
+    if (plan.document.sourceType === 'LIVE_AUTOCAD') {
+      res.status(403).json({
+        error: 'Simulation désactivée sur un plan AutoCAD réel (LIVE_AUTOCAD). Modifiez directement l’entité dans AutoCAD.',
+        simulated: true,
+      });
+      return;
+    }
+
     const { uuid, progressDelta, status, observationNote } = req.body as {
       uuid?: string;
       progressDelta?: number;
       status?: ZoneStatus;
       observationNote?: string;
     };
-    const plan = getActivePlan();
     const zone = plan.zones.find((z) => z.uuid === uuid) ?? plan.zones[0];
     if (!zone) {
       res.status(404).json({ error: 'No zones available.' });
@@ -913,8 +1337,8 @@ async function startServer() {
     );
     const nextStatus = status || (nextProgress === 100 ? 'COMPLETED' : 'IN_PROGRESS');
 
-    pushZoneHistory(zone, 'progress', `${zone.metadata.progress}%`, `${nextProgress}%`, 'AutoCAD', 'AutoCAD Session');
-    pushZoneHistory(zone, 'status', zone.metadata.status, nextStatus, 'AutoCAD', 'AutoCAD Session');
+    pushZoneHistory(zone, 'progress', `${zone.metadata.progress}%`, `${nextProgress}%`, 'AutoCAD', '[DÉMO] Simulation');
+    pushZoneHistory(zone, 'status', zone.metadata.status, nextStatus, 'AutoCAD', '[DÉMO] Simulation');
 
     zone.metadata = {
       ...zone.metadata,
@@ -922,25 +1346,26 @@ async function startServer() {
       status: nextStatus,
       observations:
         observationNote ??
-        `AutoCAD Extension Dictionary updated externally at ${new Date().toLocaleTimeString()}.`,
+        `[DÉMO] Simulated external CAD update at ${new Date().toLocaleTimeString()}.`,
     };
     zone.revision += 1;
     zone.updatedAt = new Date().toISOString();
     zone.updatedBy = 'AutoCAD';
+    zone.syncState = 'DEMO';
     zone.fingerprint = computeFingerprint({ rawGeometry: zone.rawGeometry, metadata: zone.metadata });
     plan.document.revision += 1;
 
     const log = appendLog({
-      direction: 'AutoCAD → React',
-      action: 'AUTOCAD_OBJECT_MODIFIED',
+      direction: 'System',
+      action: 'DEMO_SIMULATED_CAD_EVENT',
       entityHandle: zone.handle,
       zoneCode: zone.code,
-      status: 'SUCCESS',
-      details: `AutoCAD database event on ${zone.code} (${zone.handle}) pushed Rev ${zone.revision} (${nextStatus}, ${nextProgress}%).`,
+      status: 'INFO',
+      details: `[DÉMO] Simulated CAD push on ${zone.code} (${zone.handle}) -> Rev ${zone.revision} (${nextStatus}, ${nextProgress}%).`,
     });
 
-    broadcast('zone:updated', { zone, documentRevision: plan.document.revision, log });
-    res.json({ zone, documentRevision: plan.document.revision, log });
+    broadcast('zone:updated', { zone, documentRevision: plan.document.revision, simulated: true, log });
+    res.json({ zone, documentRevision: plan.document.revision, simulated: true, log });
   });
 
   app.get('/api/diagnostics', requireBearerAuth, (_req, res) => {
@@ -1167,51 +1592,40 @@ async function startServer() {
 
   // Direct read of the currently active DWG inside running AutoCAD via .bundle Bridge
   app.post('/api/cad/read-active-dwg', requireBearerAuth, async (_req, res) => {
-    const info = getWindowsBundleInfo();
-    if (!info.isWindows) {
+    if (process.platform !== 'win32') {
       res.status(400).json({
         error: 'La lecture directe AutoCAD nécessite Windows avec le serveur lancé en local (npm run dev).',
       });
       return;
     }
-    if (!info.activeSession?.url || !info.activeSession?.token) {
-      res.status(404).json({
+
+    const bridge = await callLocalAutoCadBridge<Partial<PlanDocument>>('GET', '/api/plan', undefined, 30000);
+    if (!bridge.reachable) {
+      res.status(bridge.session ? 502 : 404).json({
         error:
+          bridge.error ||
           'Aucune session AutoCAD active détectée. Ouvrez AutoCAD avec un fichier .DWG (ou exécutez STARTDASHBOARD).',
       });
       return;
     }
-
-    try {
-      const bridgeRes = await fetch(`${info.activeSession.url.replace(/\/$/, '')}/api/plan`, {
-        headers: { Authorization: `Bearer ${info.activeSession.token}` },
-        signal: AbortSignal.timeout(30000),
-      });
-      if (!bridgeRes.ok) {
-        const msg = await bridgeRes.text();
-        res.status(502).json({ error: `AutoCAD Bridge error (${bridgeRes.status}): ${msg}` });
-        return;
-      }
-
-      const rawBridgeText = (await bridgeRes.text()).replace(/^\uFEFF/, '').trim();
-      const rawPlan = JSON.parse(rawBridgeText) as Partial<PlanDocument>;
-      const plan = normalizeImportedPlan(rawPlan, 'LIVE_AUTOCAD');
-      const state = store.getState();
-      state.documents[plan.document.id] = plan;
-      state.activeDocumentId = plan.document.id;
-      const log = appendLog({
-        direction: 'AutoCAD → React',
-        action: 'ACTIVE_DWG_EXTRACTED',
-        status: 'SUCCESS',
-        details: `Extracted active AutoCAD drawing ${plan.document.name} (${plan.zones.length} zones, ${plan.backgroundEntities.length} entities).`,
-      });
-      broadcast('plan:updated', { plan, log });
-      res.json({ plan, log, dwg: info.activeSession.dwg || plan.document.name });
-    } catch (err) {
-      res.status(502).json({
-        error: `Impossible de contacter le Bridge AutoCAD (${info.activeSession.url}): ${(err as Error).message}`,
-      });
+    if (bridge.status !== 200 || !bridge.data) {
+      res.status(502).json({ error: `AutoCAD Bridge error (${bridge.status}): ${bridge.error}` });
+      return;
     }
+
+    const plan = normalizeImportedPlan(bridge.data, 'LIVE_AUTOCAD');
+    const state = store.getState();
+    const merged = mergeWithExistingAppState(plan, state.documents[plan.document.id]);
+    state.documents[merged.document.id] = merged;
+    state.activeDocumentId = merged.document.id;
+    const log = appendLog({
+      direction: 'AutoCAD → React',
+      action: 'ACTIVE_DWG_EXTRACTED',
+      status: 'SUCCESS',
+      details: `Extracted active AutoCAD drawing ${merged.document.name} (${merged.zones.length} zones, ${merged.backgroundEntities.length} entities).`,
+    });
+    broadcast('plan:updated', { plan: merged, log });
+    res.json({ plan: merged, log, dwg: bridge.session?.dwg || merged.document.name });
   });
 
   // Native .DWG file import via AutoCAD .bundle Bridge (POST /api/dwg/read) or headless accoreconsole.exe
@@ -1239,41 +1653,28 @@ async function startServer() {
     }
 
     const safeFileName = path.basename(fileName || filePath || 'imported.dwg');
-    const info = getWindowsBundleInfo();
 
     // Strategy 1: Live running AutoCAD Bridge (.bundle DLL -> POST /api/dwg/read)
-    if (info.activeSession?.url && info.activeSession?.token) {
-      try {
-        const bridgeRes = await fetch(`${info.activeSession.url.replace(/\/$/, '')}/api/dwg/read`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${info.activeSession.token}`,
-          },
-          body: JSON.stringify({ fileName: safeFileName, base64, filePath }),
-          signal: AbortSignal.timeout(45000),
-        });
-
-        if (bridgeRes.ok) {
-          const rawBridgeText = (await bridgeRes.text()).replace(/^\uFEFF/, '').trim();
-          const rawPlan = JSON.parse(rawBridgeText) as Partial<PlanDocument>;
-          const plan = normalizeImportedPlan(rawPlan, 'IMPORTED_DWG');
-          const state = store.getState();
-          state.documents[plan.document.id] = plan;
-          state.activeDocumentId = plan.document.id;
-          const log = appendLog({
-            direction: 'AutoCAD → React',
-            action: 'DWG_IMPORTED_VIA_BRIDGE',
-            status: 'SUCCESS',
-            details: `Imported .DWG "${plan.document.name}" via AutoCAD Bridge DLL (${plan.zones.length} zones, ${plan.backgroundEntities.length} entities).`,
-          });
-          broadcast('plan:updated', { plan, log });
-          res.json({ plan, log, engine: 'AutoCAD Live Bridge (.bundle)' });
-          return;
-        }
-      } catch {
-        // Fall through cleanly to headless accoreconsole.exe
-      }
+    const liveRead = await callLocalAutoCadBridge<Partial<PlanDocument>>(
+      'POST',
+      '/api/dwg/read',
+      { fileName: safeFileName, base64, filePath },
+      45000
+    );
+    if (liveRead.reachable && liveRead.status === 200 && liveRead.data) {
+      const plan = normalizeImportedPlan(liveRead.data, 'IMPORTED_DWG');
+      const state = store.getState();
+      state.documents[plan.document.id] = plan;
+      state.activeDocumentId = plan.document.id;
+      const log = appendLog({
+        direction: 'AutoCAD → React',
+        action: 'DWG_IMPORTED_VIA_BRIDGE',
+        status: 'SUCCESS',
+        details: `Imported .DWG "${plan.document.name}" via AutoCAD Bridge DLL (${plan.zones.length} zones, ${plan.backgroundEntities.length} entities).`,
+      });
+      broadcast('plan:updated', { plan, log });
+      res.json({ plan, log, engine: 'AutoCAD Live Bridge (.bundle)' });
+      return;
     }
 
     // Strategy 2: Headless Autodesk Core Console (accoreconsole.exe) + deployed .bundle DLL

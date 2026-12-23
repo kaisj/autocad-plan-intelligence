@@ -73,6 +73,8 @@ namespace Kjl.AutoCadBridge
         public string Observations { get; set; } = "";
         public string? CustomColor { get; set; }
         public string? Phase { get; set; }
+        public int Revision { get; set; } = 1;
+        public string Fingerprint { get; set; } = "";
     }
 
     public class SvgPathDto
@@ -111,6 +113,7 @@ namespace Kjl.AutoCadBridge
         public string Fingerprint { get; set; } = "";
         public string UpdatedAt { get; set; } = DateTime.UtcNow.ToString("O");
         public string UpdatedBy { get; set; } = "AutoCAD";
+        public string SyncState { get; set; } = "SYNCED";
     }
 
     public class LayerDto

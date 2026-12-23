@@ -240,6 +240,27 @@ namespace Kjl.AutoCadBridge
             }
         }
 
+        private static double SafeElevation(Func<double> getter)
+        {
+            try { return Math.Round(getter(), 4); }
+            catch { return 0; }
+        }
+
+        private static ZoneDto FinalizeZone(ZoneDto zone, ZoneMetadataDto? meta)
+        {
+            var resolvedMeta = meta ?? zone.Metadata;
+            resolvedMeta.Uuid = zone.Uuid;
+            int rev = Math.Max(1, meta?.Revision ?? 1);
+            string fp = MetadataManager.ComputeFingerprint(zone.Handle, zone.NativeArea, zone.NativePerimeter, resolvedMeta);
+            resolvedMeta.Revision = rev;
+            resolvedMeta.Fingerprint = fp;
+            zone.Metadata = resolvedMeta;
+            zone.Revision = rev;
+            zone.Fingerprint = fp;
+            zone.SyncState = "SYNCED";
+            return zone;
+        }
+
         private ZoneDto? ExtractZoneEntity(
             Transaction tr,
             Entity ent,
@@ -272,7 +293,7 @@ namespace Kjl.AutoCadBridge
                 var bbox = SafeBoundingBox(ent, metrics.Bounds);
                 var (uuid, meta, source) = MetadataManager.ReadOrCreateZoneMetadata(tr, ent, writeMissingUuids);
 
-                return new ZoneDto
+                return FinalizeZone(new ZoneDto
                 {
                     Uuid = uuid,
                     Handle = ent.Handle.ToString(),
@@ -285,7 +306,7 @@ namespace Kjl.AutoCadBridge
                     Area = Math.Round(nativeArea * toMeters * toMeters, 4),
                     Perimeter = Math.Round(nativePerim * toMeters, 4),
                     MeasurementUnit = unitAbbr,
-                    Elevation = Math.Round(pline.Elevation, 4),
+                    Elevation = SafeElevation(() => pline.Elevation),
                     IsClosed = true,
                     HasBulgeSegments = hasBulge,
                     IdentificationSource = source,
@@ -299,7 +320,7 @@ namespace Kjl.AutoCadBridge
                     RawGeometry = new RawGeometryDto { Kind = "Contours", Contours = contours },
                     Geometry = SvgConverter.ConvertContours(contours),
                     Metadata = meta ?? new ZoneMetadataDto { Uuid = uuid, Code = $"Z-{ent.Handle}", Name = ent.Layer, Lot = ent.Layer }
-                };
+                }, meta);
             }
 
             if (ent is Circle circle)
@@ -307,7 +328,7 @@ namespace Kjl.AutoCadBridge
                 var (uuid, meta, source) = MetadataManager.ReadOrCreateZoneMetadata(tr, ent, writeMissingUuids);
                 double area = Math.PI * circle.Radius * circle.Radius;
                 double perim = 2.0 * Math.PI * circle.Radius;
-                return new ZoneDto
+                return FinalizeZone(new ZoneDto
                 {
                     Uuid = uuid,
                     Handle = ent.Handle.ToString(),
@@ -340,7 +361,7 @@ namespace Kjl.AutoCadBridge
                     },
                     Geometry = SvgConverter.ConvertCircle(circle.Center.X, circle.Center.Y, circle.Radius),
                     Metadata = meta ?? new ZoneMetadataDto { Uuid = uuid, Code = $"CIR-{ent.Handle}", Name = ent.Layer, Lot = ent.Layer }
-                };
+                }, meta);
             }
 
             if (ent is Hatch hatch)
@@ -373,7 +394,7 @@ namespace Kjl.AutoCadBridge
                 int holes = 0;
                 foreach (var c in contours) if (c.IsHole) holes++;
 
-                return new ZoneDto
+                return FinalizeZone(new ZoneDto
                 {
                     Uuid = uuid,
                     Handle = ent.Handle.ToString(),
@@ -386,7 +407,7 @@ namespace Kjl.AutoCadBridge
                     Area = Math.Round(nativeArea * toMeters * toMeters, 4),
                     Perimeter = Math.Round(metrics.Perimeter * toMeters, 4),
                     MeasurementUnit = unitAbbr,
-                    Elevation = Math.Round(hatch.Elevation, 4),
+                    Elevation = SafeElevation(() => hatch.Elevation),
                     IsClosed = true,
                     HoleCount = holes,
                     IdentificationSource = source,
@@ -400,7 +421,7 @@ namespace Kjl.AutoCadBridge
                     RawGeometry = new RawGeometryDto { Kind = "Contours", Contours = contours },
                     Geometry = SvgConverter.ConvertContours(contours),
                     Metadata = meta ?? new ZoneMetadataDto { Uuid = uuid, Code = $"H-{ent.Handle}", Name = ent.Layer, Lot = ent.Layer }
-                };
+                }, meta);
             }
 
             if (ent is Polyline2d p2d && p2d.Closed)
@@ -431,7 +452,7 @@ namespace Kjl.AutoCadBridge
                     var bbox = SafeBoundingBox(ent, metrics.Bounds);
                     var (uuid, meta, source) = MetadataManager.ReadOrCreateZoneMetadata(tr, ent, writeMissingUuids);
 
-                    return new ZoneDto
+                    return FinalizeZone(new ZoneDto
                     {
                         Uuid = uuid,
                         Handle = ent.Handle.ToString(),
@@ -444,7 +465,7 @@ namespace Kjl.AutoCadBridge
                         Area = Math.Round(nativeArea * toMeters * toMeters, 4),
                         Perimeter = Math.Round(nativePerim * toMeters, 4),
                         MeasurementUnit = unitAbbr,
-                        Elevation = Math.Round(p2d.Elevation, 4),
+                        Elevation = SafeElevation(() => p2d.Elevation),
                         IsClosed = true,
                         HasBulgeSegments = hasBulge,
                         IdentificationSource = source,
@@ -458,7 +479,7 @@ namespace Kjl.AutoCadBridge
                         RawGeometry = new RawGeometryDto { Kind = "Contours", Contours = contours },
                         Geometry = SvgConverter.ConvertContours(contours),
                         Metadata = meta ?? new ZoneMetadataDto { Uuid = uuid, Code = $"Z-{ent.Handle}", Name = ent.Layer, Lot = ent.Layer }
-                    };
+                    }, meta);
                 }
             }
 

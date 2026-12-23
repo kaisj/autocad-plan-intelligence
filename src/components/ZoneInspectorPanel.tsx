@@ -171,6 +171,10 @@ export function ZoneInspectorPanel({
             </h2>
             <p className="text-xs font-mono text-slate-500 dark:text-slate-400 mt-0.5 truncate">
               #{primary.handle} · Rev {primary.revision} · {primary.entityType}
+              {primary.syncState === 'APP_ONLY' && (lang === 'fr' ? ' · App DB' : ' · App Only')}
+              {primary.syncState === 'DEMO' && (lang === 'fr' ? ' · DÉMO' : ' · DEMO')}
+              {primary.syncState === 'CONFLICT' && (lang === 'fr' ? ' · Conflit' : ' · Conflict')}
+              {primary.syncState === 'SYNCED' && (lang === 'fr' ? ' · AutoCAD' : ' · Synced')}
             </p>
           </div>
           <span

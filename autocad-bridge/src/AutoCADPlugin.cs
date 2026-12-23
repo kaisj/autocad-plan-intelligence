@@ -25,9 +25,6 @@ namespace Kjl.AutoCadBridge
             _syncManager = new SynchronizationManager(_docManager, _logger);
             _apiServer = new ApiServer(_docManager, _syncManager, _logger);
 
-            // Always hook DocumentManager events immediately even if no DWG is open yet
-            _syncManager.AttachToActiveDocument();
-
             if (ShouldAutoStart())
             {
                 TryAutoStartBridge();
@@ -45,10 +42,21 @@ namespace Kjl.AutoCadBridge
 
         private void OnFirstIdle(object? sender, EventArgs e)
         {
-            if (Application.DocumentManager.MdiActiveDocument?.Editor == null) return;
-            Application.Idle -= OnFirstIdle;
-            _syncManager?.AttachToActiveDocument();
-            PrintStartupBanner();
+            try
+            {
+                if (Application.DocumentManager.MdiActiveDocument?.Editor == null) return;
+                Application.Idle -= OnFirstIdle;
+                _docManager?.CaptureMainThreadContext();
+                if (_apiServer != null && _apiServer.IsRunning)
+                {
+                    _syncManager?.AttachToActiveDocument();
+                }
+                PrintStartupBanner();
+            }
+            catch (System.Exception ex)
+            {
+                _logger.Warn($"OnFirstIdle skipped: {ex.Message}");
+            }
         }
 
         private static bool ShouldAutoStart()
@@ -123,11 +131,13 @@ namespace Kjl.AutoCadBridge
 
             try
             {
+                _docManager.CaptureMainThreadContext();
                 string token = _apiServer.Start(5080);
                 _syncManager.AttachToActiveDocument();
                 var plan = _syncManager.TriggerFullSync("STARTDASHBOARD");
 
                 ed?.WriteMessage($"\n[KJL] Bridge listening on http://127.0.0.1:5080 (WebSocket: ws://127.0.0.1:5080/ws)");
+                ed?.WriteMessage($"\n[KJL] Safety mode: {_syncManager.SafetyMode} (use DASHSAFETYMODE to change)");
                 ed?.WriteMessage($"\n[KJL] Extracted {plan.Zones.Count} zones ({plan.Diagnostics.Count} diagnostics).");
                 ed?.WriteMessage($"\n[KJL] Session Bearer Token: {token}");
             }
@@ -270,6 +280,32 @@ namespace Kjl.AutoCadBridge
             ed.WriteMessage($"\n  Safety Mode   : {safety}");
             ed.WriteMessage($"\n  Cached Zones  : {cached?.Zones.Count ?? 0}");
             ed.WriteMessage($"\n  Bridge URL    : http://127.0.0.1:5080 (WS: ws://127.0.0.1:5080/ws)");
+            ed.WriteMessage($"\n  Bridge Active : {_apiServer?.IsRunning == true}");
+        }
+
+        [CommandMethod("DASHSAFETYMODE")]
+        public void DashSafetyModeCommand()
+        {
+            var doc = Application.DocumentManager.MdiActiveDocument;
+            var ed = doc?.Editor;
+            if (ed == null || _syncManager == null) return;
+
+            var opts = new PromptKeywordOptions($"\n[KJL] Current mode: {_syncManager.SafetyMode}. Select new safety mode");
+            opts.Keywords.Add("READ_ONLY");
+            opts.Keywords.Add("CONTROLLED_SYNC");
+            opts.Keywords.Add("ADVANCED_SYNC");
+            opts.AllowNone = true;
+
+            var res = ed.GetKeywords(opts);
+            if (res.Status == PromptStatus.OK && Enum.TryParse<BridgeSafetyMode>(res.StringResult, true, out var nextMode))
+            {
+                _syncManager.SetSafetyMode(nextMode, "AUTOCAD_COMMAND");
+                ed.WriteMessage($"\n[KJL] Safety mode updated to {nextMode}.");
+            }
+            else
+            {
+                ed.WriteMessage($"\n[KJL] Safety mode remains {_syncManager.SafetyMode}.");
+            }
         }
     }
 }

@@ -134,6 +134,7 @@ namespace Kjl.AutoCadBridge
             _listener.Prefixes.Add($"http://127.0.0.1:{port}/");
             _listener.Start();
 
+            _syncManager.BridgeActive = true;
             Task.Run(() => ListenLoopAsync(_cts.Token));
             WriteSessionDiscoveryFile(port, _sessionToken);
             _logger.Info($"Localhost API server started on http://127.0.0.1:{port}/");
@@ -142,6 +143,7 @@ namespace Kjl.AutoCadBridge
 
         public void Stop()
         {
+            _syncManager.BridgeActive = false;
             _cts?.Cancel();
             _listener?.Stop();
             _listener?.Close();
@@ -212,13 +214,14 @@ namespace Kjl.AutoCadBridge
             var req = ctx.Request;
             var res = ctx.Response;
 
-            // Restrict Origin to localhost / AI Studio preview
+            // Restrict Origin strictly to localhost / 127.0.0.1 loopback origins
             string? origin = req.Headers["Origin"];
-            if (!string.IsNullOrEmpty(origin))
+            if (IsAllowedLoopbackOrigin(origin))
             {
-                res.Headers.Add("Access-Control-Allow-Origin", origin);
+                res.Headers.Add("Access-Control-Allow-Origin", origin!);
                 res.Headers.Add("Access-Control-Allow-Headers", "Authorization, Content-Type");
                 res.Headers.Add("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS");
+                res.Headers.Add("Vary", "Origin");
             }
 
             if (req.HttpMethod == "OPTIONS")
@@ -257,7 +260,42 @@ namespace Kjl.AutoCadBridge
             {
                 if (req.HttpMethod == "GET" && path == "/api/health")
                 {
-                    await WriteJsonAsync(res, 200, new { status = "ok", bridge = "KjlAutoCadBridge", safetyMode = _syncManager.SafetyMode.ToString() });
+                    await WriteJsonAsync(res, 200, new
+                    {
+                        status = "ok",
+                        bridge = "KjlAutoCadBridge",
+                        bridgeActive = _syncManager.BridgeActive,
+                        activeDocument = _docManager.ActiveDocument?.Name,
+                        safetyMode = _syncManager.SafetyMode.ToString()
+                    });
+                    return;
+                }
+
+                if (req.HttpMethod == "GET" && path == "/api/sync-status")
+                {
+                    await WriteJsonAsync(res, 200, _syncManager.GetSyncStatus());
+                    return;
+                }
+
+                if (req.HttpMethod == "GET" && path == "/api/safety-mode")
+                {
+                    await WriteJsonAsync(res, 200, new { safetyMode = _syncManager.SafetyMode.ToString() });
+                    return;
+                }
+
+                if (req.HttpMethod == "POST" && path == "/api/safety-mode")
+                {
+                    using var reader = new StreamReader(req.InputStream, Encoding.UTF8);
+                    string body = await reader.ReadToEndAsync();
+                    var payload = JsonSerializer.Deserialize<SafetyModeRequest>(body, JsonOpts);
+                    if (payload == null || string.IsNullOrWhiteSpace(payload.Mode) ||
+                        !Enum.TryParse<BridgeSafetyMode>(payload.Mode.Trim(), true, out var parsedMode))
+                    {
+                        await WriteJsonAsync(res, 400, new { error = "Invalid safety mode. Use READ_ONLY, CONTROLLED_SYNC, or ADVANCED_SYNC." });
+                        return;
+                    }
+                    _syncManager.SetSafetyMode(parsedMode, "REST_API");
+                    await WriteJsonAsync(res, 200, new { safetyMode = parsedMode.ToString(), confirmedByAutoCAD = true });
                     return;
                 }
 
@@ -289,6 +327,19 @@ namespace Kjl.AutoCadBridge
                     return;
                 }
 
+                if (req.HttpMethod == "GET" && path.StartsWith("/api/zones/") && !path.EndsWith("/metadata"))
+                {
+                    string uuid = Uri.UnescapeDataString(path.Substring("/api/zones/".Length));
+                    var zone = await _docManager.RunInAcadContextAsync(_ => _syncManager.GetZoneByUuid(uuid));
+                    if (zone == null)
+                    {
+                        await WriteJsonAsync(res, 404, new { error = $"Zone '{uuid}' not found." });
+                        return;
+                    }
+                    await WriteJsonAsync(res, 200, zone);
+                    return;
+                }
+
                 if (req.HttpMethod == "POST" && path == "/api/sync")
                 {
                     var plan = await _docManager.RunInAcadContextAsync(_ => _syncManager.TriggerFullSync("REST_API"));
@@ -298,23 +349,24 @@ namespace Kjl.AutoCadBridge
 
                 if (req.HttpMethod == "POST" && path.StartsWith("/api/zoom/"))
                 {
-                    string uuid = path.Substring("/api/zoom/".Length);
+                    string uuid = Uri.UnescapeDataString(path.Substring("/api/zoom/".Length));
                     bool ok = await _docManager.RunInAcadContextAsync(_ => _docManager.ZoomToZone(uuid));
-                    await WriteJsonAsync(res, ok ? 200 : 404, new { ok, uuid });
+                    await WriteJsonAsync(res, ok ? 200 : 404, new { ok, uuid, confirmedByAutoCAD = ok });
                     return;
                 }
 
                 if (req.HttpMethod == "POST" && path.StartsWith("/api/select/"))
                 {
-                    string uuid = path.Substring("/api/select/".Length);
+                    string uuid = Uri.UnescapeDataString(path.Substring("/api/select/".Length));
                     bool ok = await _docManager.RunInAcadContextAsync(_ => _docManager.SelectEntityByUuidOrHandle(uuid));
-                    await WriteJsonAsync(res, ok ? 200 : 404, new { ok, uuid });
+                    await WriteJsonAsync(res, ok ? 200 : 404, new { ok, uuid, confirmedByAutoCAD = ok });
                     return;
                 }
 
                 if (req.HttpMethod == "PATCH" && path.StartsWith("/api/zones/") && path.EndsWith("/metadata"))
                 {
-                    string uuid = path.Substring("/api/zones/".Length, path.Length - "/api/zones/".Length - "/metadata".Length);
+                    string uuid = Uri.UnescapeDataString(
+                        path.Substring("/api/zones/".Length, path.Length - "/api/zones/".Length - "/metadata".Length));
                     using var reader = new StreamReader(req.InputStream, Encoding.UTF8);
                     string body = await reader.ReadToEndAsync();
                     var payload = JsonSerializer.Deserialize<PatchMetadataRequest>(body, JsonOpts);
@@ -325,8 +377,31 @@ namespace Kjl.AutoCadBridge
                     }
 
                     var result = await _docManager.RunInAcadContextAsync(_ =>
-                        _syncManager.ApplyMetadataUpdate(uuid, payload.Metadata, payload.ExpectedRevision));
-                    await WriteJsonAsync(res, result.StatusCode, new { message = result.Message, zone = result.UpdatedZone });
+                        _syncManager.ApplyMetadataUpdate(uuid, payload.Metadata, payload.ExpectedRevision, payload.ForceOverwrite));
+
+                    if (result.StatusCode == 409)
+                    {
+                        await WriteJsonAsync(res, 409, new
+                        {
+                            error = result.Message,
+                            message = result.Message,
+                            confirmedByAutoCAD = false,
+                            serverRevision = result.UpdatedZone?.Revision ?? 0,
+                            serverMetadata = result.UpdatedZone?.Metadata,
+                            zone = result.UpdatedZone
+                        });
+                        return;
+                    }
+
+                    await WriteJsonAsync(res, result.StatusCode, new
+                    {
+                        message = result.Message,
+                        error = result.Success ? null : result.Message,
+                        confirmedByAutoCAD = result.AutoCadCommitted,
+                        documentRevision = result.DocumentRevision,
+                        fingerprint = result.UpdatedZone?.Fingerprint,
+                        zone = result.UpdatedZone
+                    });
                     return;
                 }
 
@@ -393,6 +468,20 @@ namespace Kjl.AutoCadBridge
             }
         }
 
+        private static bool IsAllowedLoopbackOrigin(string? origin)
+        {
+            if (string.IsNullOrWhiteSpace(origin)) return false;
+            if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri)) return false;
+            if (uri.Scheme != "http" && uri.Scheme != "https") return false;
+            return uri.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase)
+                || uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private class SafetyModeRequest
+        {
+            public string? Mode { get; set; }
+        }
+
         private class ReadDwgRequest
         {
             public string? FileName { get; set; }
@@ -404,6 +493,7 @@ namespace Kjl.AutoCadBridge
         {
             public ZoneMetadataDto Metadata { get; set; } = new();
             public int ExpectedRevision { get; set; }
+            public bool ForceOverwrite { get; set; }
         }
 
         private static async Task WriteJsonAsync(HttpListenerResponse res, int status, object payload)
