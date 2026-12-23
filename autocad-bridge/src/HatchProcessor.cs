@@ -88,7 +88,7 @@ namespace Kjl.AutoCadBridge
                                 var pts = ell.GetSamplePoints(samples);
                                 for (int s = 0; s < pts.Length - 1; s++)
                                 {
-                                    var p = pts[s].Point;
+                                    var p = pts[s];
                                     var wcs = new Point3d(p.X, p.Y, elevation).TransformBy(ocsToWcs);
                                     contour.Vertices.Add(new CadVertexDto { X = wcs.X, Y = wcs.Y, Bulge = 0 });
                                 }
@@ -99,7 +99,7 @@ namespace Kjl.AutoCadBridge
                                 var pts = nurb.GetSamplePoints(samples);
                                 for (int s = 0; s < pts.Length - 1; s++)
                                 {
-                                    var p = pts[s].Point;
+                                    var p = pts[s];
                                     var wcs = new Point3d(p.X, p.Y, elevation).TransformBy(ocsToWcs);
                                     contour.Vertices.Add(new CadVertexDto { X = wcs.X, Y = wcs.Y, Bulge = 0 });
                                 }

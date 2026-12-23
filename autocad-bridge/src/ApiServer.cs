@@ -289,7 +289,7 @@ namespace Kjl.AutoCadBridge
                     string body = await reader.ReadToEndAsync();
                     var payload = JsonSerializer.Deserialize<SafetyModeRequest>(body, JsonOpts);
                     if (payload == null || string.IsNullOrWhiteSpace(payload.Mode) ||
-                        !Enum.TryParse<BridgeSafetyMode>(payload.Mode.Trim(), true, out var parsedMode))
+                        !Enum.TryParse<BridgeSafetyMode>(payload.Mode!.Trim(), true, out var parsedMode))
                     {
                         await WriteJsonAsync(res, 400, new { error = "Invalid safety mode. Use READ_ONLY, CONTROLLED_SYNC, or ADVANCED_SYNC." });
                         return;
