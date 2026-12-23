@@ -1,6 +1,7 @@
 import type {
   CadDiagnostic,
   ClassificationRule,
+  ExtractionFilterConfig,
   LotEntity,
   PlanDocument,
   SyncLogEntry,
@@ -193,6 +194,36 @@ export class BridgeApiClient {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || 'Failed to update safety mode.');
+    return data;
+  }
+
+  async getExtractionFilter(): Promise<{
+    filter: ExtractionFilterConfig;
+    autoCadSynced?: boolean;
+  }> {
+    const res = await fetch(this.url('/api/extraction-filter'), { headers: this.headers() });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Failed to load extraction filter.');
+    if (Array.isArray(data.layerPrefixes)) {
+      return { filter: data as ExtractionFilterConfig, autoCadSynced: true };
+    }
+    return data;
+  }
+
+  async setExtractionFilter(filter: ExtractionFilterConfig): Promise<{
+    filter: ExtractionFilterConfig;
+    autoCadSynced?: boolean;
+    autoCadMessage?: string;
+    plan?: PlanDocument;
+    log?: SyncLogEntry;
+  }> {
+    const res = await fetch(this.url('/api/extraction-filter'), {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify(filter),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Failed to update extraction filter.');
     return data;
   }
 

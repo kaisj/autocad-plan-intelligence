@@ -12,21 +12,33 @@ namespace Kjl.AutoCadBridge
             var contours = new List<RawContourDto>();
             var diagnostics = new List<DiagnosticDto>();
 
-            if (!hatch.Associative)
+            try
             {
-                diagnostics.Add(new DiagnosticDto
+                if (!hatch.Associative)
                 {
-                    Severity = "warning",
-                    Code = "NON_ASSOCIATIVE_HATCH",
-                    Message = $"Hatch {hatch.Handle} on layer {hatch.Layer} is non-associative; extracting loop vertices directly.",
-                    Handle = hatch.Handle.ToString(),
-                    Layer = hatch.Layer
-                });
+                    diagnostics.Add(new DiagnosticDto
+                    {
+                        Severity = "warning",
+                        Code = "NON_ASSOCIATIVE_HATCH",
+                        Message = $"Hatch {hatch.Handle} on layer {hatch.Layer} is non-associative; extracting loop vertices directly.",
+                        Handle = hatch.Handle.ToString(),
+                        Layer = hatch.Layer
+                    });
+                }
+            }
+            catch
+            {
+                // ignore eNotApplicable on associative property
             }
 
             Matrix3d ocsToWcs = Matrix3d.PlaneToWorld(hatch.Normal);
+            double elevation = 0;
+            try { elevation = hatch.Elevation; } catch { elevation = 0; }
 
-            for (int i = 0; i < hatch.NumberOfLoops; i++)
+            int loopCount = 0;
+            try { loopCount = hatch.NumberOfLoops; } catch { return (contours, diagnostics); }
+
+            for (int i = 0; i < loopCount; i++)
             {
                 try
                 {
@@ -46,7 +58,7 @@ namespace Kjl.AutoCadBridge
                     {
                         foreach (BulgeVertex bv in loop.Polyline)
                         {
-                            var wcs = new Point3d(bv.Vertex.X, bv.Vertex.Y, hatch.Elevation).TransformBy(ocsToWcs);
+                            var wcs = new Point3d(bv.Vertex.X, bv.Vertex.Y, elevation).TransformBy(ocsToWcs);
                             contour.Vertices.Add(new CadVertexDto
                             {
                                 X = wcs.X,
@@ -60,21 +72,44 @@ namespace Kjl.AutoCadBridge
                         foreach (Curve2d curve in loop.Curves)
                         {
                             if (curve == null) continue;
-                            var sp = curve.StartPoint;
-                            var wcs = new Point3d(sp.X, sp.Y, hatch.Elevation).TransformBy(ocsToWcs);
-                            double bulge = 0;
+
                             if (curve is CircularArc2d arc)
                             {
+                                var sp = arc.StartPoint;
+                                var wcs = new Point3d(sp.X, sp.Y, elevation).TransformBy(ocsToWcs);
                                 double sweep = arc.EndAngle - arc.StartAngle;
                                 if (arc.IsClockWise) sweep = -sweep;
-                                bulge = Math.Tan(sweep / 4.0);
+                                double bulge = Math.Tan(sweep / 4.0);
+                                contour.Vertices.Add(new CadVertexDto { X = wcs.X, Y = wcs.Y, Bulge = bulge });
                             }
-                            contour.Vertices.Add(new CadVertexDto
+                            else if (curve is EllipticalArc2d ell)
                             {
-                                X = wcs.X,
-                                Y = wcs.Y,
-                                Bulge = bulge
-                            });
+                                int samples = 24;
+                                var pts = ell.GetSamplePoints(samples);
+                                for (int s = 0; s < pts.Length - 1; s++)
+                                {
+                                    var p = pts[s].Point;
+                                    var wcs = new Point3d(p.X, p.Y, elevation).TransformBy(ocsToWcs);
+                                    contour.Vertices.Add(new CadVertexDto { X = wcs.X, Y = wcs.Y, Bulge = 0 });
+                                }
+                            }
+                            else if (curve is NurbCurve2d nurb)
+                            {
+                                int samples = Math.Max(12, Math.Min(64, nurb.NumControlPoints * 4));
+                                var pts = nurb.GetSamplePoints(samples);
+                                for (int s = 0; s < pts.Length - 1; s++)
+                                {
+                                    var p = pts[s].Point;
+                                    var wcs = new Point3d(p.X, p.Y, elevation).TransformBy(ocsToWcs);
+                                    contour.Vertices.Add(new CadVertexDto { X = wcs.X, Y = wcs.Y, Bulge = 0 });
+                                }
+                            }
+                            else
+                            {
+                                var sp = curve.StartPoint;
+                                var wcs = new Point3d(sp.X, sp.Y, elevation).TransformBy(ocsToWcs);
+                                contour.Vertices.Add(new CadVertexDto { X = wcs.X, Y = wcs.Y, Bulge = 0 });
+                            }
                         }
                     }
 
@@ -125,23 +160,11 @@ namespace Kjl.AutoCadBridge
         {
             foreach (var txt in texts)
             {
+                if (string.IsNullOrWhiteSpace(txt.Content)) continue;
                 var matched = new List<ZoneDto>();
                 foreach (var zone in zones)
                 {
-                    if (zone.RawGeometry.Contours == null || zone.RawGeometry.Contours.Count == 0) continue;
-                    bool insideOuter = false;
-                    bool insideHole = false;
-
-                    foreach (var c in zone.RawGeometry.Contours)
-                    {
-                        if (GeometryEngine.PointInPolygon(txt.Position, c.Vertices))
-                        {
-                            if (c.IsHole) insideHole = true;
-                            else insideOuter = true;
-                        }
-                    }
-
-                    if (insideOuter && !insideHole)
+                    if (GeometryEngine.PointInRawGeometry(txt.Position, zone.RawGeometry))
                     {
                         matched.Add(zone);
                     }
@@ -150,7 +173,13 @@ namespace Kjl.AutoCadBridge
                 if (matched.Count == 1)
                 {
                     var target = matched[0];
-                    if (target.IdentificationSource != "EXTENSION_DICTIONARY_UUID")
+                    target.TextCandidates ??= new List<string>();
+                    if (!target.TextCandidates.Contains(txt.Content))
+                    {
+                        target.TextCandidates.Add(txt.Content);
+                    }
+                    if (target.IdentificationSource != "EXTENSION_DICTIONARY_UUID" &&
+                        target.IdentificationSource != "CONTAINED_TEXT")
                     {
                         target.Code = txt.Content;
                         target.Metadata.Code = txt.Content;
@@ -159,6 +188,14 @@ namespace Kjl.AutoCadBridge
                 }
                 else if (matched.Count > 1)
                 {
+                    foreach (var target in matched)
+                    {
+                        target.TextCandidates ??= new List<string>();
+                        if (!target.TextCandidates.Contains(txt.Content))
+                        {
+                            target.TextCandidates.Add(txt.Content);
+                        }
+                    }
                     diagnostics.Add(new DiagnosticDto
                     {
                         Severity = "warning",

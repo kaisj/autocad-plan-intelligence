@@ -114,6 +114,7 @@ namespace Kjl.AutoCadBridge
         public string UpdatedAt { get; set; } = DateTime.UtcNow.ToString("O");
         public string UpdatedBy { get; set; } = "AutoCAD";
         public string SyncState { get; set; } = "SYNCED";
+        public List<string>? TextCandidates { get; set; }
     }
 
     public class LayerDto
@@ -182,5 +183,21 @@ namespace Kjl.AutoCadBridge
         public List<ZoneDto> Zones { get; set; } = new();
         public List<BackgroundEntityDto> BackgroundEntities { get; set; } = new();
         public List<DiagnosticDto> Diagnostics { get; set; } = new();
+    }
+
+    public class PlanDeltaDto
+    {
+        public string DocumentId { get; set; } = "";
+        public string DocumentName { get; set; } = "";
+        public int DocumentRevision { get; set; } = 1;
+        public string Reason { get; set; } = "AUTOCAD_DELTA";
+        public string Timestamp { get; set; } = DateTime.UtcNow.ToString("O");
+        public List<ZoneDto> AddedZones { get; set; } = new();
+        public List<ZoneDto> UpdatedZones { get; set; } = new();
+        public List<string> RemovedZoneUuids { get; set; } = new();
+        public List<string> RemovedHandles { get; set; } = new();
+        public List<BackgroundEntityDto> UpdatedBackgroundEntities { get; set; } = new();
+        public List<string> RemovedBackgroundHandles { get; set; } = new();
+        public int TotalZones { get; set; }
     }
 }

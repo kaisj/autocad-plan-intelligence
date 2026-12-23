@@ -121,6 +121,11 @@ namespace Kjl.AutoCadBridge
                 new TypedValue((int)DxfCode.Start, "LWPOLYLINE"),
                 new TypedValue((int)DxfCode.Start, "POLYLINE"),
                 new TypedValue((int)DxfCode.Start, "CIRCLE"),
+                new TypedValue((int)DxfCode.Start, "ELLIPSE"),
+                new TypedValue((int)DxfCode.Start, "SPLINE"),
+                new TypedValue((int)DxfCode.Start, "HATCH"),
+                new TypedValue((int)DxfCode.Start, "REGION"),
+                new TypedValue((int)DxfCode.Start, "INSERT"),
                 new TypedValue((int)DxfCode.Start, "TEXT"),
                 new TypedValue((int)DxfCode.Start, "MTEXT"),
                 new TypedValue((int)DxfCode.Operator, "OR>")
@@ -128,7 +133,7 @@ namespace Kjl.AutoCadBridge
 
             var selOpts = new PromptSelectionOptions
             {
-                MessageForAdding = "\nSelect AutoCAD entities (Lines, Arcs, Polylines, Circles, Text) to export to IR JSON: "
+                MessageForAdding = "\nSelect AutoCAD entities (Lines, Arcs, Polylines, Circles, Ellipses, Splines, Hatches, Regions, Blocks, Text) to export to IR JSON: "
             };
 
             var selResult = ed.GetSelection(selOpts, new SelectionFilter(filterValues));
@@ -264,7 +269,7 @@ namespace Kjl.AutoCadBridge
                 PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
                 DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
             });
-            File.WriteAllText(outPath, json);
+            File.WriteAllText(outPath, json, new System.Text.UTF8Encoding(false));
 
             ed.WriteMessage($"\n[KJL] Exported {exportDoc.Entities.Count} selected entities ({unitName}, WCS) to: {outPath}");
             return outPath;
@@ -279,8 +284,16 @@ namespace Kjl.AutoCadBridge
         {
             var (uuid, meta, source) = MetadataManager.ReadOrCreateZoneMetadata(tr, ent, writeMissingUuids);
             var bbox = SafeBoundingBox3D(ent);
-            var c = ent.Color.ColorValue;
-            string hex = $"#{c.R:X2}{c.G:X2}{c.B:X2}";
+            string hex = "#64748B";
+            try
+            {
+                var c = ent.Color.ColorValue;
+                hex = $"#{c.R:X2}{c.G:X2}{c.B:X2}";
+            }
+            catch
+            {
+                // Keep default hex if entity color is unavailable (e.g. ByLayer/eNotApplicable)
+            }
 
             var baseRecord = new IrEntityRecord
             {
@@ -391,7 +404,7 @@ namespace Kjl.AutoCadBridge
                 baseRecord.EntityType = "Polyline";
                 baseRecord.SourceCoordinateSystem = "OCS";
                 baseRecord.Normal = ToIrPoint(pline.Normal);
-                baseRecord.Elevation = pline.Elevation;
+                try { baseRecord.Elevation = pline.Elevation; } catch { baseRecord.Elevation = 0.0; }
                 baseRecord.IsClosed = pline.Closed;
                 try { baseRecord.NativeLength = pline.Length; } catch { baseRecord.NativeLength = 0.0; }
                 baseRecord.LengthMeters = baseRecord.NativeLength * toMeters;
@@ -438,7 +451,7 @@ namespace Kjl.AutoCadBridge
                 baseRecord.EntityType = "Polyline2d";
                 baseRecord.SourceCoordinateSystem = "OCS";
                 baseRecord.Normal = ToIrPoint(p2d.Normal);
-                baseRecord.Elevation = p2d.Elevation;
+                try { baseRecord.Elevation = p2d.Elevation; } catch { baseRecord.Elevation = 0.0; }
                 baseRecord.IsClosed = p2d.Closed;
                 try { baseRecord.NativeLength = p2d.Length; } catch { baseRecord.NativeLength = 0.0; }
                 baseRecord.LengthMeters = baseRecord.NativeLength * toMeters;
@@ -481,8 +494,8 @@ namespace Kjl.AutoCadBridge
                 baseRecord.SourceCoordinateSystem = "WCS";
                 baseRecord.Normal = new IrPoint3D { Z = 1 };
                 baseRecord.IsClosed = p3d.Closed;
-                baseRecord.NativeLength = p3d.Length;
-                baseRecord.LengthMeters = p3d.Length * toMeters;
+                try { baseRecord.NativeLength = p3d.Length; } catch { baseRecord.NativeLength = 0.0; }
+                baseRecord.LengthMeters = baseRecord.NativeLength * toMeters;
                 baseRecord.Geometry = new { kind = "Polyline", closed = p3d.Closed, hasBulges = false, vertices };
                 baseRecord.SvgPath = SvgConverter.ConvertContours(new List<RawContourDto>
                 {
@@ -553,6 +566,181 @@ namespace Kjl.AutoCadBridge
                     rotationRad = mText.Rotation
                 };
                 baseRecord.SvgPath = new SvgPathDto { D = "", FillRule = "nonzero" };
+                return baseRecord;
+            }
+
+            if (ent is Ellipse ellipse && ellipse.MajorRadius > 1e-6 && ellipse.MinorRadius > 1e-6)
+            {
+                double rotRad = Math.Atan2(ellipse.MajorAxis.Y, ellipse.MajorAxis.X);
+                var metrics = GeometryEngine.ComputeEllipseMetrics(
+                    ellipse.Center.X, ellipse.Center.Y, ellipse.MajorRadius, ellipse.MinorRadius, rotRad);
+                double area = 0.0;
+                if (ellipse.Closed)
+                {
+                    try { area = ellipse.Area; } catch { area = metrics.Area; }
+                }
+                baseRecord.EntityType = "Ellipse";
+                baseRecord.SourceCoordinateSystem = "WCS";
+                baseRecord.Normal = ToIrPoint(ellipse.Normal);
+                baseRecord.Elevation = ellipse.Center.Z;
+                baseRecord.IsClosed = ellipse.Closed;
+                baseRecord.NativeLength = metrics.Perimeter;
+                baseRecord.LengthMeters = metrics.Perimeter * toMeters;
+                baseRecord.NativeArea = area;
+                baseRecord.AreaSquareMeters = area * toMeters * toMeters;
+                baseRecord.Geometry = new
+                {
+                    kind = "Ellipse",
+                    center = ToIrPoint(ellipse.Center),
+                    majorRadius = ellipse.MajorRadius,
+                    minorRadius = ellipse.MinorRadius,
+                    rotationRad = rotRad,
+                    closed = ellipse.Closed
+                };
+                baseRecord.SvgPath = SvgConverter.ConvertEllipse(
+                    ellipse.Center.X, ellipse.Center.Y, ellipse.MajorRadius, ellipse.MinorRadius, rotRad);
+                return baseRecord;
+            }
+
+            if (ent is Hatch hatch)
+            {
+                var (contours, hatchDiags) = HatchProcessor.ExtractHatchContours(hatch);
+                diagnostics.AddRange(hatchDiags);
+                if (contours.Count == 0) return null;
+                var metrics = GeometryEngine.ComputeContoursMetrics(contours);
+                double area;
+                try { area = hatch.Area; } catch { area = metrics.Area; }
+                baseRecord.EntityType = "Hatch";
+                baseRecord.SourceCoordinateSystem = "OCS";
+                baseRecord.Normal = ToIrPoint(hatch.Normal);
+                try { baseRecord.Elevation = hatch.Elevation; } catch { baseRecord.Elevation = 0.0; }
+                baseRecord.IsClosed = true;
+                baseRecord.NativeLength = metrics.Perimeter;
+                baseRecord.LengthMeters = metrics.Perimeter * toMeters;
+                baseRecord.NativeArea = area;
+                baseRecord.AreaSquareMeters = area * toMeters * toMeters;
+                baseRecord.Geometry = new { kind = "Contours", contours };
+                baseRecord.SvgPath = SvgConverter.ConvertContours(contours);
+                return baseRecord;
+            }
+
+            if (ent is Spline spline)
+            {
+                var contourVertices = new List<CadVertexDto>();
+                try
+                {
+                    double t0 = spline.StartParam;
+                    double t1 = spline.EndParam;
+                    const int segments = 48;
+                    for (int i = 0; i <= segments; i++)
+                    {
+                        double t = t0 + (t1 - t0) * (i / (double)segments);
+                        var pt = spline.GetPointAtParameter(t);
+                        contourVertices.Add(new CadVertexDto { X = pt.X, Y = pt.Y, Bulge = 0.0 });
+                    }
+                }
+                catch { }
+                if (contourVertices.Count < 2) return null;
+                var contours = new List<RawContourDto> { new() { Closed = spline.Closed, IsHole = false, Vertices = contourVertices } };
+                var metrics = GeometryEngine.ComputeContoursMetrics(contours);
+                double area = 0.0;
+                if (spline.Closed)
+                {
+                    try { area = spline.Area; } catch { area = metrics.Area; }
+                }
+                baseRecord.EntityType = "Spline";
+                baseRecord.SourceCoordinateSystem = "WCS";
+                baseRecord.IsClosed = spline.Closed;
+                baseRecord.NativeLength = metrics.Perimeter;
+                baseRecord.LengthMeters = metrics.Perimeter * toMeters;
+                baseRecord.NativeArea = area;
+                baseRecord.AreaSquareMeters = area * toMeters * toMeters;
+                baseRecord.Geometry = new { kind = "Contours", closed = spline.Closed, contours };
+                baseRecord.SvgPath = SvgConverter.ConvertContours(contours);
+                return baseRecord;
+            }
+
+            if (ent is Region region)
+            {
+                var exploded = new DBObjectCollection();
+                var contourVertices = new List<CadVertexDto>();
+                try
+                {
+                    region.Explode(exploded);
+                    foreach (DBObject obj in exploded)
+                    {
+                        if (obj is Line l)
+                        {
+                            if (contourVertices.Count == 0)
+                                contourVertices.Add(new CadVertexDto { X = l.StartPoint.X, Y = l.StartPoint.Y });
+                            contourVertices.Add(new CadVertexDto { X = l.EndPoint.X, Y = l.EndPoint.Y });
+                        }
+                        else if (obj is Arc a)
+                        {
+                            contourVertices.Add(new CadVertexDto { X = a.StartPoint.X, Y = a.StartPoint.Y, Bulge = Math.Tan(a.TotalAngle / 4.0) });
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    foreach (DBObject obj in exploded)
+                    {
+                        try { obj.Dispose(); } catch { }
+                    }
+                }
+                if (contourVertices.Count < 3) return null;
+                var contours = new List<RawContourDto> { new() { Closed = true, IsHole = false, Vertices = contourVertices } };
+                var metrics = GeometryEngine.ComputeContoursMetrics(contours);
+                double area;
+                double perim;
+                try { area = region.Area; } catch { area = metrics.Area; }
+                try { perim = region.Perimeter; } catch { perim = metrics.Perimeter; }
+                baseRecord.EntityType = "Region";
+                baseRecord.SourceCoordinateSystem = "WCS";
+                baseRecord.IsClosed = true;
+                baseRecord.NativeLength = perim;
+                baseRecord.LengthMeters = perim * toMeters;
+                baseRecord.NativeArea = area;
+                baseRecord.AreaSquareMeters = area * toMeters * toMeters;
+                baseRecord.Geometry = new { kind = "Contours", contours };
+                baseRecord.SvgPath = SvgConverter.ConvertContours(contours);
+                return baseRecord;
+            }
+
+            if (ent is BlockReference bref)
+            {
+                var attrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                try
+                {
+                    foreach (ObjectId attId in bref.AttributeCollection)
+                    {
+                        if (attId.IsErased) continue;
+                        var att = tr.GetObject(attId, OpenMode.ForRead) as AttributeReference;
+                        if (att == null || att.IsErased || att.Invisible) continue;
+                        attrs[att.Tag ?? ""] = att.TextString ?? "";
+                    }
+                }
+                catch { }
+                string blockName = "";
+                try { blockName = bref.Name ?? ""; } catch { }
+                baseRecord.EntityType = "BlockReference";
+                baseRecord.SourceCoordinateSystem = "WCS";
+                baseRecord.Normal = ToIrPoint(bref.Normal);
+                baseRecord.Elevation = bref.Position.Z;
+                baseRecord.Geometry = new
+                {
+                    kind = "BlockReference",
+                    name = blockName,
+                    position = ToIrPoint(bref.Position),
+                    rotationRad = bref.Rotation,
+                    attributes = attrs
+                };
+                baseRecord.SvgPath = new SvgPathDto
+                {
+                    D = $"M {Fmt(bref.Position.X - 0.4)} {Fmt(-bref.Position.Y)} L {Fmt(bref.Position.X + 0.4)} {Fmt(-bref.Position.Y)} M {Fmt(bref.Position.X)} {Fmt(-(bref.Position.Y - 0.4))} L {Fmt(bref.Position.X)} {Fmt(-(bref.Position.Y + 0.4))}",
+                    FillRule = "nonzero"
+                };
                 return baseRecord;
             }
 

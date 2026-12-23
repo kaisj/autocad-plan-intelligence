@@ -138,9 +138,12 @@ foreach ($t in $Targets) {
         <Command Local="STARTDASHBOARD" Global="STARTDASHBOARD" />
         <Command Local="STOPDASHBOARD" Global="STOPDASHBOARD" />
         <Command Local="SYNCDASHBOARD" Global="SYNCDASHBOARD" />
+        <Command Local="DASHSAFETYMODE" Global="DASHSAFETYMODE" />
+        <Command Local="DASHFILTER" Global="DASHFILTER" />
         <Command Local="SELECTZONE" Global="SELECTZONE" />
         <Command Local="SHOWZONE" Global="SHOWZONE" />
         <Command Local="EXPORTPLANJSON" Global="EXPORTPLANJSON" />
+        <Command Local="EXPORTPLANJSONTO" Global="EXPORTPLANJSONTO" />
         <Command Local="EXPORTSELECTEDJSON" Global="EXPORTSELECTEDJSON" />
         <Command Local="VALIDATEDASH" Global="VALIDATEDASH" />
         <Command Local="DASHSTATUS" Global="DASHSTATUS" />
@@ -203,9 +206,12 @@ foreach ($t in $Targets) {
         <Command Local="STARTDASHBOARD" Global="STARTDASHBOARD" />
         <Command Local="STOPDASHBOARD" Global="STOPDASHBOARD" />
         <Command Local="SYNCDASHBOARD" Global="SYNCDASHBOARD" />
+        <Command Local="DASHSAFETYMODE" Global="DASHSAFETYMODE" />
+        <Command Local="DASHFILTER" Global="DASHFILTER" />
         <Command Local="SELECTZONE" Global="SELECTZONE" />
         <Command Local="SHOWZONE" Global="SHOWZONE" />
         <Command Local="EXPORTPLANJSON" Global="EXPORTPLANJSON" />
+        <Command Local="EXPORTPLANJSONTO" Global="EXPORTPLANJSONTO" />
         <Command Local="EXPORTSELECTEDJSON" Global="EXPORTSELECTEDJSON" />
         <Command Local="VALIDATEDASH" Global="VALIDATEDASH" />
         <Command Local="DASHSTATUS" Global="DASHSTATUS" />

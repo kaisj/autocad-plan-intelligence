@@ -299,6 +299,32 @@ namespace Kjl.AutoCadBridge
                     return;
                 }
 
+                if (req.HttpMethod == "GET" && path == "/api/extraction-filter")
+                {
+                    await WriteJsonAsync(res, 200, _syncManager.GetExtractionFilter());
+                    return;
+                }
+
+                if (req.HttpMethod == "POST" && path == "/api/extraction-filter")
+                {
+                    using var reader = new StreamReader(req.InputStream, Encoding.UTF8);
+                    string body = await reader.ReadToEndAsync();
+                    var payload = JsonSerializer.Deserialize<ExtractionFilterOptions>(body, JsonOpts);
+                    if (payload == null)
+                    {
+                        await WriteJsonAsync(res, 400, new { error = "Invalid extraction filter payload." });
+                        return;
+                    }
+                    var plan = await _docManager.RunInAcadContextAsync(_ => _syncManager.SetExtractionFilter(payload));
+                    await WriteJsonAsync(res, 200, new
+                    {
+                        filter = _syncManager.GetExtractionFilter(),
+                        plan,
+                        confirmedByAutoCAD = true
+                    });
+                    return;
+                }
+
                 if (req.HttpMethod == "GET" && path == "/api/plan")
                 {
                     var plan = await _docManager.RunInAcadContextAsync(_ => _syncManager.GetCachedOrExtract()!);
@@ -436,7 +462,7 @@ namespace Kjl.AutoCadBridge
                             sideDb.ReadDwgFile(targetPath, Autodesk.AutoCAD.DatabaseServices.FileOpenMode.OpenForReadAndAllShare, true, "");
                             sideDb.CloseInput(true);
                             var extractor = new EntityExtractor(_logger);
-                            var extracted = extractor.ExtractFromDatabase(sideDb, displayName, 1);
+                            var extracted = extractor.ExtractFromDatabase(sideDb, displayName, 1, _syncManager.GetExtractionFilter());
                             extracted.Document.SourceType = "IMPORTED_DWG";
                             return extracted;
                         });

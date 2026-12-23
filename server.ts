@@ -963,6 +963,106 @@ async function startServer() {
     });
   });
 
+  // Configurable AutoCAD extraction filter (DASH_ prefix, layer states, UUID persistence)
+  let currentExtractionFilter = {
+    layerPrefixes: ['DASH_'],
+    strictLayerPrefixFilter: true,
+    includeLockedLayers: true,
+    includeFrozenLayers: false,
+    includeHiddenLayers: false,
+    includeXrefs: false,
+    writeMissingUuidsToDictionary: false,
+  };
+
+  app.get('/api/extraction-filter', requireBearerAuth, async (_req, res) => {
+    const bridge = await callLocalAutoCadBridge<Partial<typeof currentExtractionFilter>>(
+      'GET',
+      '/api/extraction-filter',
+      undefined,
+      2500
+    );
+    if (bridge.reachable && bridge.status === 200 && bridge.data && Array.isArray(bridge.data.layerPrefixes)) {
+      currentExtractionFilter = {
+        layerPrefixes: bridge.data.layerPrefixes.map((p) => String(p).trim()).filter(Boolean).slice(0, 20),
+        strictLayerPrefixFilter: Boolean(bridge.data.strictLayerPrefixFilter ?? true),
+        includeLockedLayers: Boolean(bridge.data.includeLockedLayers ?? true),
+        includeFrozenLayers: Boolean(bridge.data.includeFrozenLayers ?? false),
+        includeHiddenLayers: Boolean(bridge.data.includeHiddenLayers ?? false),
+        includeXrefs: Boolean(bridge.data.includeXrefs ?? false),
+        writeMissingUuidsToDictionary: Boolean(bridge.data.writeMissingUuidsToDictionary ?? false),
+      };
+      res.json({ filter: currentExtractionFilter, autoCadSynced: true });
+      return;
+    }
+    res.json({ filter: currentExtractionFilter, autoCadSynced: false });
+  });
+
+  app.post('/api/extraction-filter', requireBearerAuth, async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawPrefixes = Array.isArray(body.layerPrefixes) ? body.layerPrefixes : ['DASH_'];
+    const cleanedPrefixes = Array.from(
+      new Set(
+        rawPrefixes
+          .map((p) => (typeof p === 'string' ? p.trim() : ''))
+          .filter((p) => p.length > 0 && p.length <= 64)
+      )
+    ).slice(0, 20);
+
+    const nextFilter = {
+      layerPrefixes: cleanedPrefixes,
+      strictLayerPrefixFilter: Boolean(body.strictLayerPrefixFilter ?? true),
+      includeLockedLayers: Boolean(body.includeLockedLayers ?? true),
+      includeFrozenLayers: Boolean(body.includeFrozenLayers ?? false),
+      includeHiddenLayers: Boolean(body.includeHiddenLayers ?? false),
+      includeXrefs: Boolean(body.includeXrefs ?? false),
+      writeMissingUuidsToDictionary: Boolean(body.writeMissingUuidsToDictionary ?? false),
+    };
+    currentExtractionFilter = nextFilter;
+
+    const bridge = await callLocalAutoCadBridge<{
+      filter?: typeof currentExtractionFilter;
+      plan?: Partial<PlanDocument>;
+      confirmedByAutoCAD?: boolean;
+    }>('POST', '/api/extraction-filter', nextFilter, 30000);
+
+    const autoCadSynced =
+      bridge.reachable && bridge.status === 200 && Boolean(bridge.data?.confirmedByAutoCAD);
+
+    let updatedPlan: PlanDocument | undefined;
+    if (autoCadSynced && bridge.data?.plan && Array.isArray(bridge.data.plan.zones)) {
+      const state = store.getState();
+      const currentPlan = getActivePlan();
+      const normalized = normalizeImportedPlan(bridge.data.plan, 'LIVE_AUTOCAD');
+      updatedPlan = mergeWithExistingAppState(
+        normalized,
+        state.documents[normalized.document.id] ?? currentPlan
+      );
+      state.documents[updatedPlan.document.id] = updatedPlan;
+      state.activeDocumentId = updatedPlan.document.id;
+    }
+
+    const log = appendLog({
+      direction: autoCadSynced ? 'React → AutoCAD' : 'System',
+      action: autoCadSynced ? 'EXTRACTION_FILTER_APPLIED' : 'EXTRACTION_FILTER_SAVED_LOCAL',
+      status: autoCadSynced ? 'SUCCESS' : 'INFO',
+      details: autoCadSynced
+        ? `Filter applied in AutoCAD (prefixes=[${nextFilter.layerPrefixes.join(', ')}], strict=${nextFilter.strictLayerPrefixFilter}, writeUuids=${nextFilter.writeMissingUuidsToDictionary}).`
+        : `Filter saved locally (prefixes=[${nextFilter.layerPrefixes.join(', ')}]); will apply on next AutoCAD connection.`,
+    });
+
+    if (updatedPlan) {
+      broadcast('plan:updated', { plan: updatedPlan, log });
+    }
+
+    res.json({
+      filter: nextFilter,
+      autoCadSynced,
+      autoCadMessage: autoCadSynced ? 'Filter applied and plan re-extracted from AutoCAD.' : bridge.error,
+      plan: updatedPlan,
+      log,
+    });
+  });
+
   app.post('/api/zoom/:uuid', requireBearerAuth, async (req, res) => {
     const zone = getActivePlan().zones.find((z) => z.uuid === req.params.uuid);
     if (!zone) {
@@ -1649,6 +1749,11 @@ async function startServer() {
         error:
           'Le décodage binaire natif des fichiers .DWG nécessite Windows avec AutoCAD et la DLL .bundle déployée (ou utilisez un export .DXF / .JSON).',
       });
+      return;
+    }
+
+    if (filePath && path.extname(filePath).toLowerCase() !== '.dwg') {
+      res.status(400).json({ error: 'Only .dwg file paths are allowed for native DWG import.' });
       return;
     }
 

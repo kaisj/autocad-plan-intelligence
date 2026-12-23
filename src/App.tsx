@@ -24,6 +24,7 @@ import {
 import type {
   ClassificationRule,
   ConflictRecord,
+  PlanDelta,
   PlanDocument,
   SyncLogEntry,
   SyncMode,
@@ -160,6 +161,58 @@ export default function App() {
               z.uuid === updatedZone.uuid ? updatedZone : z
             ),
           }));
+          if (log) setSyncLogs((prev) => [log, ...prev].slice(0, 200));
+        } else if (msg.type === 'plan:delta') {
+          const delta = (msg.payload.delta ?? msg.payload) as PlanDelta;
+          const log = msg.payload.log as SyncLogEntry | undefined;
+          if (delta && typeof delta.documentRevision === 'number') {
+            const removedUuids = new Set(delta.removedZoneUuids ?? []);
+            const updatedByUuid = new Map(
+              (delta.updatedZones ?? []).map((z) => [z.uuid, z])
+            );
+            const removedBgHandles = new Set(delta.removedBackgroundHandles ?? []);
+
+            setPlan((prev) => {
+              const keptZones = prev.zones
+                .filter((z) => !removedUuids.has(z.uuid))
+                .map((z) => updatedByUuid.get(z.uuid) ?? z);
+              const existingUuids = new Set(keptZones.map((z) => z.uuid));
+              const addedZones = (delta.addedZones ?? []).filter(
+                (z) => !existingUuids.has(z.uuid)
+              );
+
+              const keptBg = prev.backgroundEntities.filter(
+                (b) => !removedBgHandles.has(b.handle)
+              );
+              const nextBg = [
+                ...keptBg,
+                ...(delta.updatedBackgroundEntities ?? []),
+              ];
+
+              return {
+                ...prev,
+                document: {
+                  ...prev.document,
+                  revision: delta.documentRevision,
+                  extractedAt: delta.timestamp || prev.document.extractedAt,
+                },
+                zones: [...keptZones, ...addedZones],
+                backgroundEntities: nextBg,
+              };
+            });
+
+            if (removedUuids.size > 0) {
+              setSelectedIds((prev) => {
+                let changed = false;
+                const next = new Set<string>();
+                prev.forEach((id) => {
+                  if (removedUuids.has(id)) changed = true;
+                  else next.add(id);
+                });
+                return changed ? next : prev;
+              });
+            }
+          }
           if (log) setSyncLogs((prev) => [log, ...prev].slice(0, 200));
         } else if (msg.type === 'plan:updated' || msg.type === 'document:switched') {
           const nextPlan = (msg.payload.plan ?? msg.payload) as PlanDocument;

@@ -11,6 +11,7 @@ namespace Kjl.AutoCadBridge
     {
         private const string DictKey = "KJL_PLAN_INTELLIGENCE";
         private const string XRecordName = "ZONE_METADATA_V1";
+        private const int XRecordChunkSize = 200;
 
         private static readonly JsonSerializerOptions ReadOpts = new()
         {
@@ -86,13 +87,23 @@ namespace Kjl.AutoCadBridge
                         {
                             var xrec = tr.GetObject(subDict.GetAt(XRecordName), OpenMode.ForRead) as Xrecord;
                             var values = xrec?.Data?.AsArray();
-                            if (values != null && values.Length > 0 && values[0].Value is string json && !string.IsNullOrWhiteSpace(json))
+                            if (values != null && values.Length > 0)
                             {
-                                var meta = JsonSerializer.Deserialize<ZoneMetadataDto>(json, ReadOpts);
-                                if (meta != null && !string.IsNullOrWhiteSpace(meta.Uuid))
+                                var sb = new StringBuilder();
+                                for (int i = 0; i < values.Length; i++)
                                 {
-                                    meta.Revision = Math.Max(1, meta.Revision);
-                                    return (meta.Uuid, meta, "EXTENSION_DICTIONARY_UUID");
+                                    if (values[i].Value is string chunk)
+                                        sb.Append(chunk);
+                                }
+                                string json = sb.ToString();
+                                if (!string.IsNullOrWhiteSpace(json))
+                                {
+                                    var meta = JsonSerializer.Deserialize<ZoneMetadataDto>(json, ReadOpts);
+                                    if (meta != null && !string.IsNullOrWhiteSpace(meta.Uuid))
+                                    {
+                                        meta.Revision = Math.Max(1, meta.Revision);
+                                        return (meta.Uuid, meta, "EXTENSION_DICTIONARY_UUID");
+                                    }
                                 }
                             }
                         }
@@ -126,6 +137,22 @@ namespace Kjl.AutoCadBridge
             return (stableUuid, null, "AUTOCAD_HANDLE");
         }
 
+        private static ResultBuffer BuildChunkedResultBuffer(string json)
+        {
+            var rb = new ResultBuffer();
+            if (string.IsNullOrEmpty(json))
+            {
+                rb.Add(new TypedValue((int)DxfCode.Text, ""));
+                return rb;
+            }
+            for (int offset = 0; offset < json.Length; offset += XRecordChunkSize)
+            {
+                int len = Math.Min(XRecordChunkSize, json.Length - offset);
+                rb.Add(new TypedValue((int)DxfCode.Text, json.Substring(offset, len)));
+            }
+            return rb;
+        }
+
         public static void WriteZoneMetadata(Transaction tr, Entity ent, ZoneMetadataDto metadata)
         {
             if (ent.IsErased)
@@ -155,7 +182,7 @@ namespace Kjl.AutoCadBridge
             }
 
             string json = JsonSerializer.Serialize(metadata, WriteOpts);
-            using var buffer = new ResultBuffer(new TypedValue((int)DxfCode.Text, json));
+            using var buffer = BuildChunkedResultBuffer(json);
 
             if (kjlDict.Contains(XRecordName))
             {

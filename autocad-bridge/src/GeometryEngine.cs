@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Geometry;
@@ -61,6 +62,77 @@ namespace Kjl.AutoCadBridge
                 if (intersect) inside = !inside;
             }
             return inside;
+        }
+
+        public static bool PointInRawGeometry(Point2DDto pt, RawGeometryDto raw)
+        {
+            if (string.Equals(raw.Kind, "Circle", StringComparison.OrdinalIgnoreCase) && raw.Center != null && raw.Radius.HasValue)
+            {
+                double dx = pt.X - raw.Center.X;
+                double dy = pt.Y - raw.Center.Y;
+                return Math.Sqrt(dx * dx + dy * dy) <= raw.Radius.Value;
+            }
+            if (string.Equals(raw.Kind, "Ellipse", StringComparison.OrdinalIgnoreCase) &&
+                raw.Center != null && raw.MajorRadius.HasValue && raw.MinorRadius.HasValue &&
+                raw.MajorRadius.Value > 1e-9 && raw.MinorRadius.Value > 1e-9)
+            {
+                double dx = pt.X - raw.Center.X;
+                double dy = pt.Y - raw.Center.Y;
+                double rot = raw.RotationRad ?? 0.0;
+                double cosR = Math.Cos(-rot);
+                double sinR = Math.Sin(-rot);
+                double rx = dx * cosR - dy * sinR;
+                double ry = dx * sinR + dy * cosR;
+                double a = raw.MajorRadius.Value;
+                double b = raw.MinorRadius.Value;
+                return (rx * rx) / (a * a) + (ry * ry) / (b * b) <= 1.0;
+            }
+            if (raw.Contours == null || raw.Contours.Count == 0) return false;
+            bool insideOuter = false;
+            bool insideHole = false;
+            foreach (var c in raw.Contours)
+            {
+                if (c.Vertices.Count < 3) continue;
+                if (PointInPolygon(pt, c.Vertices))
+                {
+                    if (c.IsHole) insideHole = true;
+                    else insideOuter = true;
+                }
+            }
+            return insideOuter && !insideHole;
+        }
+
+        public static (double Area, double Perimeter, BoundingBoxDto Bounds) ComputeEllipseMetrics(
+            double cx,
+            double cy,
+            double majorRadius,
+            double minorRadius,
+            double rotationRad)
+        {
+            double a = Math.Abs(majorRadius);
+            double b = Math.Abs(minorRadius);
+            double area = Math.PI * a * b;
+            // Ramanujan second approximation for ellipse perimeter
+            double denom = a + b;
+            double h = denom > 1e-12 ? Math.Pow(a - b, 2) / Math.Pow(denom, 2) : 0.0;
+            double perimeter = Math.PI * denom * (1.0 + (3.0 * h) / (10.0 + Math.Sqrt(Math.Max(0.0, 4.0 - 3.0 * h))));
+
+            double cosR = Math.Cos(rotationRad);
+            double sinR = Math.Sin(rotationRad);
+            double halfW = Math.Sqrt(a * a * cosR * cosR + b * b * sinR * sinR);
+            double halfH = Math.Sqrt(a * a * sinR * sinR + b * b * cosR * cosR);
+
+            return (
+                area,
+                perimeter,
+                new BoundingBoxDto
+                {
+                    MinX = cx - halfW,
+                    MinY = cy - halfH,
+                    MaxX = cx + halfW,
+                    MaxY = cy + halfH
+                }
+            );
         }
 
         public static (double Area, double Perimeter, BoundingBoxDto Bounds) ComputeContoursMetrics(List<RawContourDto> contours)
@@ -178,6 +250,21 @@ namespace Kjl.AutoCadBridge
         {
             double svgY = -cy;
             string d = $"M {Fmt(cx - r)} {Fmt(svgY)} A {Fmt(r)} {Fmt(r)} 0 1 0 {Fmt(cx + r)} {Fmt(svgY)} A {Fmt(r)} {Fmt(r)} 0 1 0 {Fmt(cx - r)} {Fmt(svgY)} Z";
+            return new SvgPathDto { Type = "Path", D = d, FillRule = "nonzero" };
+        }
+
+        public static SvgPathDto ConvertEllipse(double cx, double cy, double majorRadius, double minorRadius, double rotationRad)
+        {
+            double a = Math.Abs(majorRadius);
+            double b = Math.Abs(minorRadius);
+            double cosR = Math.Cos(rotationRad);
+            double sinR = Math.Sin(rotationRad);
+            double x1 = cx - a * cosR;
+            double y1 = cy - a * sinR;
+            double x2 = cx + a * cosR;
+            double y2 = cy + a * sinR;
+            double svgRotDeg = -rotationRad * (180.0 / Math.PI);
+            string d = $"M {Fmt(x1)} {Fmt(-y1)} A {Fmt(a)} {Fmt(b)} {Fmt(svgRotDeg)} 1 0 {Fmt(x2)} {Fmt(-y2)} A {Fmt(a)} {Fmt(b)} {Fmt(svgRotDeg)} 1 0 {Fmt(x1)} {Fmt(-y1)} Z";
             return new SvgPathDto { Type = "Path", D = d, FillRule = "nonzero" };
         }
     }

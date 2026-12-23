@@ -352,3 +352,28 @@ export interface VisualPreferences {
   customStatuses: StatusConfig[];
   kpiMethod: 'weighted' | 'simple';
 }
+
+export interface ExtractionFilterConfig {
+  layerPrefixes: string[];
+  strictLayerPrefixFilter: boolean;
+  includeLockedLayers: boolean;
+  includeFrozenLayers: boolean;
+  includeHiddenLayers: boolean;
+  includeXrefs: boolean;
+  writeMissingUuidsToDictionary: boolean;
+}
+
+export interface PlanDelta {
+  documentId: string;
+  documentName: string;
+  documentRevision: number;
+  reason: string;
+  timestamp: string;
+  addedZones: ZoneEntity[];
+  updatedZones: ZoneEntity[];
+  removedZoneUuids: string[];
+  removedHandles: string[];
+  updatedBackgroundEntities: BackgroundEntity[];
+  removedBackgroundHandles: string[];
+  totalZones: number;
+}

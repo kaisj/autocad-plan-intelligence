@@ -1,4 +1,5 @@
 const { app, BrowserWindow, shell } = require('electron');
+const http = require('http');
 const net = require('net');
 const path = require('path');
 const { spawn } = require('child_process');
@@ -19,19 +20,70 @@ function findFreePort(startPort) {
   });
 }
 
+function waitForServerReady(port, timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve) => {
+    const probe = () => {
+      const req = http.get(
+        { hostname: '127.0.0.1', port, path: '/api/health', timeout: 1000 },
+        (res) => {
+          res.resume();
+          if (res.statusCode && res.statusCode < 500) {
+            resolve(true);
+            return;
+          }
+          retry();
+        }
+      );
+      req.on('error', retry);
+      req.on('timeout', () => {
+        req.destroy();
+        retry();
+      });
+    };
+
+    const retry = () => {
+      if (Date.now() >= deadline) {
+        resolve(false);
+        return;
+      }
+      setTimeout(probe, 250);
+    };
+
+    probe();
+  });
+}
+
 function startBackendServer(port) {
   const rootDir = path.resolve(__dirname, '..');
-  const cmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
+  const isWin = process.platform === 'win32';
+  const cmd = isWin ? 'npx.cmd' : 'npx';
   const args = ['tsx', 'server.ts'];
 
   serverProc = spawn(cmd, args, {
     cwd: rootDir,
     env: { ...process.env, PORT: String(port) },
     stdio: 'pipe',
+    shell: isWin,
   });
 
   serverProc.stdout.on('data', (d) => process.stdout.write(`[Server] ${d}`));
   serverProc.stderr.on('data', (d) => process.stderr.write(`[Server] ${d}`));
+}
+
+function stopBackendServer() {
+  if (!serverProc) return;
+  const pid = serverProc.pid;
+  serverProc = null;
+  if (process.platform === 'win32' && pid) {
+    spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' });
+  } else if (pid) {
+    try {
+      process.kill(pid);
+    } catch {
+      // process already exited
+    }
+  }
 }
 
 function createWindow(port) {
@@ -64,7 +116,8 @@ function createWindow(port) {
 app.whenReady().then(async () => {
   activePort = await findFreePort(3000);
   startBackendServer(activePort);
-  setTimeout(() => createWindow(activePort), 1400);
+  await waitForServerReady(activePort);
+  createWindow(activePort);
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow(activePort);
@@ -72,9 +125,10 @@ app.whenReady().then(async () => {
 });
 
 app.on('window-all-closed', () => {
-  if (serverProc) {
-    serverProc.kill();
-    serverProc = null;
-  }
+  stopBackendServer();
   if (process.platform !== 'darwin') app.quit();
+});
+
+app.on('before-quit', () => {
+  stopBackendServer();
 });

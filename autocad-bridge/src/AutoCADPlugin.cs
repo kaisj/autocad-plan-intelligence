@@ -213,7 +213,12 @@ namespace Kjl.AutoCadBridge
 
             var plan = _syncManager.ExtractCurrentPlan();
             string fileName = Path.GetFileNameWithoutExtension(doc.Name) + ".kjl-plan.json";
-            string outPath = Path.Combine(Path.GetDirectoryName(doc.Name) ?? Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), fileName);
+            string? docDir = Path.GetDirectoryName(doc.Name);
+            if (string.IsNullOrWhiteSpace(docDir) || !Directory.Exists(docDir))
+            {
+                docDir = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+            }
+            string outPath = Path.Combine(docDir, fileName);
 
             var json = JsonSerializer.Serialize(plan, new JsonSerializerOptions { WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
             File.WriteAllText(outPath, json, new System.Text.UTF8Encoding(false));
@@ -233,7 +238,8 @@ namespace Kjl.AutoCadBridge
 
             string outPath = res.StringResult.Trim().Trim('"');
             var extractor = new EntityExtractor(_logger);
-            var plan = extractor.ExtractFromDatabase(doc.Database, doc.Name, 1);
+            var filter = _syncManager?.GetExtractionFilter() ?? new ExtractionFilterOptions();
+            var plan = extractor.ExtractFromDatabase(doc.Database, doc.Name, 1, filter);
 
             var json = JsonSerializer.Serialize(plan, new JsonSerializerOptions { WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
             File.WriteAllText(outPath, json, new System.Text.UTF8Encoding(false));
@@ -275,12 +281,65 @@ namespace Kjl.AutoCadBridge
             string safety = _syncManager?.SafetyMode.ToString() ?? "UNINITIALIZED";
             var cached = _syncManager?.GetCachedOrExtract();
 
+            var filter = _syncManager?.GetExtractionFilter();
+            string prefixText = filter != null && filter.LayerPrefixes.Count > 0 ? string.Join(", ", filter.LayerPrefixes) : "(all)";
+
             ed.WriteMessage($"\n[KJL Bridge Status]");
             ed.WriteMessage($"\n  Active DWG    : {activeName}");
             ed.WriteMessage($"\n  Safety Mode   : {safety}");
+            ed.WriteMessage($"\n  Layer Filter  : {prefixText} (strict={filter?.StrictLayerPrefixFilter ?? true})");
             ed.WriteMessage($"\n  Cached Zones  : {cached?.Zones.Count ?? 0}");
             ed.WriteMessage($"\n  Bridge URL    : http://127.0.0.1:5080 (WS: ws://127.0.0.1:5080/ws)");
             ed.WriteMessage($"\n  Bridge Active : {_apiServer?.IsRunning == true}");
+        }
+
+        [CommandMethod("DASHFILTER")]
+        public void DashFilterCommand()
+        {
+            var doc = Application.DocumentManager.MdiActiveDocument;
+            var ed = doc?.Editor;
+            if (ed == null || _syncManager == null) return;
+
+            var current = _syncManager.GetExtractionFilter();
+            string curPrefixes = current.LayerPrefixes.Count > 0 ? string.Join(", ", current.LayerPrefixes) : "(all)";
+            var opts = new PromptKeywordOptions($"\n[KJL] Current filter: [{curPrefixes}] strict={current.StrictLayerPrefixFilter}. Choose action");
+            opts.Keywords.Add("STRICT");
+            opts.Keywords.Add("ALL");
+            opts.Keywords.Add("PREFIXES");
+            opts.AllowNone = true;
+
+            var res = ed.GetKeywords(opts);
+            if (res.Status != PromptStatus.OK)
+            {
+                ed.WriteMessage($"\n[KJL] Extraction filter unchanged.");
+                return;
+            }
+
+            if (res.StringResult == "STRICT")
+            {
+                current.StrictLayerPrefixFilter = true;
+                var plan = _syncManager.SetExtractionFilter(current);
+                ed.WriteMessage($"\n[KJL] Strict layer prefix filter enabled ({plan.Zones.Count} zones).");
+            }
+            else if (res.StringResult == "ALL")
+            {
+                current.StrictLayerPrefixFilter = false;
+                var plan = _syncManager.SetExtractionFilter(current);
+                ed.WriteMessage($"\n[KJL] Extracting closed entities from all visible layers ({plan.Zones.Count} zones).");
+            }
+            else if (res.StringResult == "PREFIXES")
+            {
+                var pOpts = new PromptStringOptions($"\nEnter comma-separated layer prefixes <{curPrefixes}>: ") { AllowSpaces = true };
+                var pRes = ed.GetString(pOpts);
+                if (pRes.Status == PromptStatus.OK && !string.IsNullOrWhiteSpace(pRes.StringResult))
+                {
+                    current.LayerPrefixes = new System.Collections.Generic.List<string>(
+                        pRes.StringResult.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries));
+                    current.StrictLayerPrefixFilter = true;
+                    var plan = _syncManager.SetExtractionFilter(current);
+                    ed.WriteMessage($"\n[KJL] Layer prefixes updated ({plan.Zones.Count} zones).");
+                }
+            }
         }
 
         [CommandMethod("DASHSAFETYMODE")]

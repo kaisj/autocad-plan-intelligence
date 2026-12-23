@@ -21,7 +21,7 @@ import {
 } from '../cad/geometryValidator';
 import { t, type AppLanguage } from '../i18n/translations';
 import { bridgeApi, type BridgeDeployStatus, type SyncStatusResponse } from '../services/bridgeClient';
-import type { PlanDocument, VisualPreferences } from '../types/cad';
+import type { ExtractionFilterConfig, PlanDocument, VisualPreferences } from '../types/cad';
 import {
   exportDetectionReportJson,
   exportPlanSvgWithLegend,
@@ -118,15 +118,35 @@ export function BridgeAndValidationView({
   const [deployingBridge, setDeployingBridge] = useState(false);
   const [deployOutput, setDeployOutput] = useState<string | null>(null);
   const [deployError, setDeployError] = useState<string | null>(null);
+  const [filterConfig, setFilterConfig] = useState<ExtractionFilterConfig>({
+    layerPrefixes: ['DASH_'],
+    strictLayerPrefixFilter: true,
+    includeLockedLayers: true,
+    includeFrozenLayers: false,
+    includeHiddenLayers: false,
+    includeXrefs: false,
+    writeMissingUuidsToDictionary: false,
+  });
+  const [prefixInput, setPrefixInput] = useState('DASH_');
+  const [savingFilter, setSavingFilter] = useState(false);
+  const [filterStatus, setFilterStatus] = useState<{
+    type: 'success' | 'local' | 'error';
+    message: string;
+  } | null>(null);
 
   const refreshDeployStatus = async () => {
     try {
-      const [s, live] = await Promise.all([
+      const [s, live, fRes] = await Promise.all([
         bridgeApi.getBridgeDeployStatus(),
         bridgeApi.getSyncStatus().catch(() => null),
+        bridgeApi.getExtractionFilter().catch(() => null),
       ]);
       setDeployStatus(s);
       setSyncStatus(live);
+      if (fRes?.filter) {
+        setFilterConfig(fRes.filter);
+        setPrefixInput(fRes.filter.layerPrefixes.join(', '));
+      }
       return s;
     } catch {
       return null;
@@ -557,6 +577,174 @@ export function BridgeAndValidationView({
               )}
             </div>
 
+            {/* Configurable Extraction Filter (DASH_ / Layer States / UUID Persistence) */}
+            <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {lang === 'fr'
+                    ? 'Filtre d’extraction AutoCAD (DASH_ / Calques)'
+                    : 'AutoCAD Extraction Filter (DASH_ / Layers)'}
+                </div>
+                <span className="text-[10px] font-mono text-slate-400">
+                  {filterConfig.strictLayerPrefixFilter ? 'STRICT' : 'ALL'}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={prefixInput}
+                  onChange={(e) => setPrefixInput(e.target.value)}
+                  placeholder="DASH_, ZONE_"
+                  aria-label={lang === 'fr' ? 'Préfixes de calques' : 'Layer prefixes'}
+                  className="flex-1 text-xs font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded px-2.5 py-1.5 text-slate-900 dark:text-slate-100"
+                />
+                <button
+                  type="button"
+                  disabled={savingFilter || bridgeMode === 'offline'}
+                  onClick={async () => {
+                    setSavingFilter(true);
+                    setFilterStatus(null);
+                    try {
+                      const prefixes = prefixInput
+                        .split(',')
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                      const next: ExtractionFilterConfig = {
+                        ...filterConfig,
+                        layerPrefixes: prefixes,
+                      };
+                      const res = await bridgeApi.setExtractionFilter(next);
+                      setFilterConfig(res.filter);
+                      setPrefixInput(res.filter.layerPrefixes.join(', '));
+                      if (res.plan) {
+                        await onServerPlanActivated(res.plan);
+                      }
+                      setFilterStatus({
+                        type: res.autoCadSynced ? 'success' : 'local',
+                        message: res.autoCadSynced
+                          ? lang === 'fr'
+                            ? `Filtre appliqué et plan ré-extrait depuis AutoCAD (${res.plan?.zones.length ?? plan.zones.length} zones).`
+                            : `Filter applied and plan re-extracted from AutoCAD (${res.plan?.zones.length ?? plan.zones.length} zones).`
+                          : lang === 'fr'
+                            ? 'Filtre enregistré en local (AutoCAD non connecté) — sera appliqué à la prochaine connexion.'
+                            : 'Filter saved locally (AutoCAD offline) — will apply on next connection.',
+                      });
+                    } catch (err) {
+                      setFilterStatus({
+                        type: 'error',
+                        message: (err as Error).message,
+                      });
+                    } finally {
+                      setSavingFilter(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded text-xs font-medium bg-slate-900 dark:bg-sky-600 text-white hover:bg-slate-800 dark:hover:bg-sky-500 disabled:opacity-45 whitespace-nowrap cursor-pointer"
+                >
+                  {savingFilter
+                    ? lang === 'fr'
+                      ? 'Application...'
+                      : 'Applying...'
+                    : lang === 'fr'
+                      ? 'Appliquer'
+                      : 'Apply'}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] text-slate-600 dark:text-slate-400">
+                <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={filterConfig.strictLayerPrefixFilter}
+                    onChange={(e) =>
+                      setFilterConfig((prev) => ({
+                        ...prev,
+                        strictLayerPrefixFilter: e.target.checked,
+                      }))
+                    }
+                    className="rounded border-slate-300 dark:border-slate-700 text-sky-600"
+                  />
+                  <span>
+                    {lang === 'fr' ? 'Préfixe strict (repli auto)' : 'Strict prefix (auto fallback)'}
+                  </span>
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={filterConfig.includeLockedLayers}
+                    onChange={(e) =>
+                      setFilterConfig((prev) => ({
+                        ...prev,
+                        includeLockedLayers: e.target.checked,
+                      }))
+                    }
+                    className="rounded border-slate-300 dark:border-slate-700 text-sky-600"
+                  />
+                  <span>{lang === 'fr' ? 'Calques verrouillés' : 'Locked layers'}</span>
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={filterConfig.includeFrozenLayers}
+                    onChange={(e) =>
+                      setFilterConfig((prev) => ({
+                        ...prev,
+                        includeFrozenLayers: e.target.checked,
+                      }))
+                    }
+                    className="rounded border-slate-300 dark:border-slate-700 text-sky-600"
+                  />
+                  <span>{lang === 'fr' ? 'Calques gelés' : 'Frozen layers'}</span>
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={filterConfig.includeHiddenLayers}
+                    onChange={(e) =>
+                      setFilterConfig((prev) => ({
+                        ...prev,
+                        includeHiddenLayers: e.target.checked,
+                      }))
+                    }
+                    className="rounded border-slate-300 dark:border-slate-700 text-sky-600"
+                  />
+                  <span>{lang === 'fr' ? 'Calques masqués' : 'Hidden layers'}</span>
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer select-none sm:col-span-2">
+                  <input
+                    type="checkbox"
+                    checked={filterConfig.writeMissingUuidsToDictionary}
+                    onChange={(e) =>
+                      setFilterConfig((prev) => ({
+                        ...prev,
+                        writeMissingUuidsToDictionary: e.target.checked,
+                      }))
+                    }
+                    className="rounded border-slate-300 dark:border-slate-700 text-sky-600"
+                  />
+                  <span>
+                    {lang === 'fr'
+                      ? 'Écrire les UUID manquants dans Extension Dictionary (XRecord)'
+                      : 'Write missing UUIDs to Extension Dictionary (XRecord)'}
+                  </span>
+                </label>
+              </div>
+
+              {filterStatus && (
+                <p
+                  className={`text-[11px] rounded px-2.5 py-1.5 border ${
+                    filterStatus.type === 'error'
+                      ? 'text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900'
+                      : filterStatus.type === 'success'
+                        ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900'
+                        : 'text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-900'
+                  }`}
+                >
+                  {filterStatus.message}
+                </p>
+              )}
+            </div>
+
             <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -830,7 +1018,7 @@ export function BridgeAndValidationView({
                 {lang === 'fr' ? 'Commandes AutoCAD .NET incluses' : 'Included C# AutoCAD .NET Commands'}
               </div>
               <div className="font-mono text-[11px] leading-relaxed">
-                STARTDASHBOARD · STOPDASHBOARD · SYNCDASHBOARD · DASHSAFETYMODE · SELECTZONE · SHOWZONE · EXPORTPLANJSON · EXPORTPLANJSONTO · EXPORTSELECTEDJSON · DASHSTATUS · VALIDATEDASH
+                STARTDASHBOARD · STOPDASHBOARD · SYNCDASHBOARD · DASHSAFETYMODE · DASHFILTER · SELECTZONE · SHOWZONE · EXPORTPLANJSON · EXPORTPLANJSONTO · EXPORTSELECTEDJSON · DASHSTATUS · VALIDATEDASH
               </div>
             </div>
           </div>
