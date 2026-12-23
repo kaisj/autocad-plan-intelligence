@@ -24,12 +24,12 @@ Application full-stack bilingue (**FR / EN**) de lecture, vectorisation SVG nati
 L’écosystème repose sur trois briques indépendantes mais connectées :
 
 1. **Plugin AutoCAD C# (.NET) — `autocad-bridge/`**
-   - S’exécute directement dans AutoCAD (2021–2026) via `NETLOAD`.
+   - S’exécute directement dans AutoCAD (2015 / 2024–2027) via `NETLOAD` ou bundle auto-chargé.
    - Lit la base DWG native (WCS, unités `$INSUNITS`, `Polyline`, `Arc`, `Circle`, `Hatch` avec îlots/trous, `DBText`/`MText`), attribue un **UUID permanent** dans l’`ExtensionDictionary` + conserve le **Handle AutoCAD**.
    - Expose un serveur local `http://127.0.0.1:5080` + WebSocket `/ws` protégé par Bearer Token.
 
 2. **Serveur Workspace Node.js / Express — `server.ts`**
-   - Sert l’application React/Vite, persiste les données sur disque dans `.kjl-data/workspace-state.json`, gère la synchronisation temps réel WebSocket, la détection d’anomalies, les règles de lots et génère le package ZIP complet.
+   - Sert l’application React/Vite, persiste les données sur disque dans `.kjl-data/workspace-store.json`, gère la synchronisation temps réel WebSocket, la détection d’anomalies, les règles de lots et génère le package ZIP complet.
 
 3. **Interface React + SVG natif — `src/`**
    - Rendu 100 % vectoriel SVG sans perte de précision numérique (coordonnées IEEE-754 converties explicitement avec inversion d’axe Y `svgY = -wcsY`).
@@ -220,7 +220,7 @@ La barre supérieure propose un switch instantané **FR / EN**, un thème **Clai
 
 Le sélecteur en haut à droite protège le fichier DWG contre toute écriture accidentelle :
 
-1. **`Lecture seule (Sécurisé)` (`READ_ONLY`)** — Mode par défaut. Toute modification saisie dans l’interface est enregistrée uniquement dans la base applicative (`.kjl-data/workspace-state.json`) ; l’écriture vers le DWG AutoCAD est bloquée.
+1. **`Lecture seule (Sécurisé)` (`READ_ONLY`)** — Mode par défaut. Toute modification saisie dans l’interface est enregistrée uniquement dans la base applicative (`.kjl-data/workspace-store.json`) ; l’écriture vers le DWG AutoCAD est bloquée.
 2. **`Synchro contrôlée` (`CONTROLLED_SYNC`)** — Autorise l’écriture des métadonnées de suivi vers l’`ExtensionDictionary` AutoCAD avec contrôle de révision.
 3. **`Synchro avancée` (`ADVANCED_SYNC`)** — Autorise la synchronisation bidirectionnelle complète et les commandes CAD (`SELECTZONE`, `SHOWZONE`).
 
@@ -280,8 +280,8 @@ Disponibles depuis **KPIs & Exports** et **Bridge & Technique** :
 - `GET /api/session` — Token Bearer de session, mode de sécurité et préférences.
 - `GET /api/documents` · `POST /api/documents/switch` · `POST /api/documents/import` — Catalogue, changement et import de plans.
 - `GET /api/plan` · `POST /api/sync` — Plan actif et synchronisation complète.
-- `PATCH /api/zones/:uuid` — Mise à jour d’une zone (contrôle de révision `expectedRevision`).
-- `POST /api/rules/apply` · `POST /api/lots` · `PATCH /api/zones/batch` — Règles et opérations par lots.
+- `PATCH /api/zones/:uuid/metadata` — Mise à jour d’une zone (contrôle de révision `expectedRevision`).
+- `PUT /api/rules` · `POST /api/lots` · `POST /api/zones/batch` — Règles et opérations par lots.
 - `GET /api/bridge-package` — Téléchargement du ZIP complet (`autocad-bridge` + `electron` + plan actif).
 - `WS /ws?token=<TOKEN>` — Flux temps réel (`zone:updated`, `plan:updated`, `document:switched`, `safety:changed`, `preferences:updated`).
 
