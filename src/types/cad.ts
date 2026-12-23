@@ -377,3 +377,67 @@ export interface PlanDelta {
   removedBackgroundHandles: string[];
   totalZones: number;
 }
+
+export type DeltaHighlightMap = Record<string, 'added' | 'updated'>;
+
+export interface PlanSnapshot {
+  id: string;
+  documentId: string;
+  label: string;
+  note?: string;
+  createdAt: string;
+  documentRevision: number;
+  zoneCount: number;
+  totalArea: number;
+  weightedProgress: number;
+  completedCount: number;
+  plan: PlanDocument;
+}
+
+export interface PlanSnapshotSummary {
+  id: string;
+  documentId: string;
+  label: string;
+  note?: string;
+  createdAt: string;
+  documentRevision: number;
+  zoneCount: number;
+  totalArea: number;
+  weightedProgress: number;
+  completedCount: number;
+}
+
+export interface ZoneDiffEntry {
+  uuid: string;
+  handle: string;
+  code: string;
+  name: string;
+  changeType: 'added' | 'removed' | 'modified';
+  areaBefore?: number;
+  areaAfter?: number;
+  progressBefore?: number;
+  progressAfter?: number;
+  statusBefore?: string;
+  statusAfter?: string;
+  lotBefore?: string;
+  lotAfter?: string;
+}
+
+export interface PlanDiffSummary {
+  addedCount: number;
+  removedCount: number;
+  modifiedCount: number;
+  unchangedCount: number;
+  totalAreaDelta: number;
+  weightedProgressDelta: number;
+  entries: ZoneDiffEntry[];
+}
+
+export interface LocalTeamProfile {
+  id: string;
+  name: string;
+  role: 'owner' | 'editor' | 'viewer';
+  createdAt: string;
+}
+
+

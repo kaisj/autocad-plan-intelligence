@@ -2,8 +2,11 @@ import type {
   CadDiagnostic,
   ClassificationRule,
   ExtractionFilterConfig,
+  LocalTeamProfile,
   LotEntity,
   PlanDocument,
+  PlanSnapshot,
+  PlanSnapshotSummary,
   SyncLogEntry,
   SyncMode,
   ValidationStatus,
@@ -487,6 +490,127 @@ export class BridgeApiClient {
     if (!res.ok) {
       throw new Error(data.error || 'Failed to read open .DWG from AutoCAD.');
     }
+    return data;
+  }
+
+  async getSnapshots(documentId?: string): Promise<PlanSnapshotSummary[]> {
+    const q = documentId ? `?documentId=${encodeURIComponent(documentId)}` : '';
+    const res = await fetch(this.url(`/api/snapshots${q}`), { headers: this.headers() });
+    if (!res.ok) return [];
+    return res.json();
+  }
+
+  async getSnapshotById(id: string): Promise<PlanSnapshot> {
+    const res = await fetch(this.url(`/api/snapshots/${encodeURIComponent(id)}`), {
+      headers: this.headers(),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Failed to load snapshot.');
+    return data;
+  }
+
+  async createSnapshot(
+    label: string,
+    note?: string
+  ): Promise<{ snapshot: PlanSnapshotSummary; log: SyncLogEntry }> {
+    const res = await fetch(this.url('/api/snapshots'), {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({ label, note }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Failed to save snapshot.');
+    return data;
+  }
+
+  async restoreSnapshot(id: string): Promise<{ plan: PlanDocument; log: SyncLogEntry }> {
+    const res = await fetch(this.url(`/api/snapshots/${encodeURIComponent(id)}/restore`), {
+      method: 'POST',
+      headers: this.headers(),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Failed to restore snapshot.');
+    return data;
+  }
+
+  async deleteSnapshot(id: string): Promise<{ ok: boolean }> {
+    const res = await fetch(this.url(`/api/snapshots/${encodeURIComponent(id)}`), {
+      method: 'DELETE',
+      headers: this.headers(),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Failed to delete snapshot.');
+    return data;
+  }
+
+  async getLocalProfiles(): Promise<{
+    profiles: LocalTeamProfile[];
+    activeProfileId: string;
+    storageFile: string;
+  }> {
+    const res = await fetch(this.url('/api/local-workspace/profiles'), {
+      headers: this.headers(),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Failed to load local profiles.');
+    return data;
+  }
+
+  async createLocalProfile(
+    name: string,
+    role: 'owner' | 'editor' | 'viewer'
+  ): Promise<{ profile: LocalTeamProfile; profiles: LocalTeamProfile[] }> {
+    const res = await fetch(this.url('/api/local-workspace/profiles'), {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({ name, role }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Failed to create local profile.');
+    return data;
+  }
+
+  async selectLocalProfile(id: string): Promise<{ activeProfileId: string }> {
+    const res = await fetch(this.url('/api/local-workspace/profiles/select'), {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({ id }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Failed to select local profile.');
+    return data;
+  }
+
+  async deleteLocalProfile(
+    id: string
+  ): Promise<{ profiles: LocalTeamProfile[]; activeProfileId: string }> {
+    const res = await fetch(this.url(`/api/local-workspace/profiles/${encodeURIComponent(id)}`), {
+      method: 'DELETE',
+      headers: this.headers(),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Failed to delete local profile.');
+    return data;
+  }
+
+  async exportLocalWorkspaceBundle(): Promise<Blob> {
+    const res = await fetch(this.url('/api/local-workspace/export'), {
+      headers: this.headers(),
+    });
+    if (!res.ok) throw new Error('Failed to export local workspace bundle.');
+    return res.blob();
+  }
+
+  async importLocalWorkspaceBundle(
+    bundle: unknown
+  ): Promise<{ plan: PlanDocument; log: SyncLogEntry }> {
+    const res = await fetch(this.url('/api/local-workspace/import'), {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify(bundle),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Failed to import local workspace bundle.');
     return data;
   }
 }

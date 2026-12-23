@@ -6,6 +6,7 @@ import {
   Eye,
   EyeOff,
   FolderPlus,
+  ScanSearch,
   Search,
   Trash2,
 } from 'lucide-react';
@@ -52,6 +53,7 @@ interface LayerAndFilterSidebarProps {
   selectedIds: Set<string>;
   onSelectZone: (uuid: string, multi: boolean) => void;
   onFocusZoneOnPlan: (uuid: string) => void;
+  onFocusLotOnPlan?: (lotId: string) => void;
 }
 
 export function LayerAndFilterSidebar({
@@ -85,6 +87,7 @@ export function LayerAndFilterSidebar({
   selectedIds,
   onSelectZone,
   onFocusZoneOnPlan,
+  onFocusLotOnPlan,
 }: LayerAndFilterSidebarProps) {
   const [expandedLots, setExpandedLots] = useState<Set<string>>(() => new Set());
   const [showNewLotForm, setShowNewLotForm] = useState(false);
@@ -314,6 +317,16 @@ export function LayerAndFilterSidebar({
                       <span className="text-[11px] font-mono text-slate-400 tabular-nums">
                         {lotZones.length}
                       </span>
+                      {onFocusLotOnPlan && lotZones.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => onFocusLotOnPlan(lot.id)}
+                          title={lang === 'fr' ? 'Zoomer sur ce lot' : 'Zoom to lot'}
+                          className="p-0.5 rounded text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 cursor-pointer"
+                        >
+                          <ScanSearch className="w-3 h-3" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => onIsolateLot(isIsolated ? null : lot.id)}

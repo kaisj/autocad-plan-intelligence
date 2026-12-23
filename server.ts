@@ -963,15 +963,19 @@ async function startServer() {
     });
   });
 
-  // Configurable AutoCAD extraction filter (DASH_ prefix, layer states, UUID persistence)
+  // Configurable AutoCAD extraction filter (persisted in disk store)
+  const storedFilter = store.getState().extractionFilter;
   let currentExtractionFilter = {
-    layerPrefixes: ['DASH_'],
-    strictLayerPrefixFilter: true,
-    includeLockedLayers: true,
-    includeFrozenLayers: false,
-    includeHiddenLayers: false,
-    includeXrefs: false,
-    writeMissingUuidsToDictionary: false,
+    layerPrefixes:
+      storedFilter && Array.isArray(storedFilter.layerPrefixes)
+        ? storedFilter.layerPrefixes.slice(0, 20)
+        : ['DASH_'],
+    strictLayerPrefixFilter: Boolean(storedFilter?.strictLayerPrefixFilter ?? true),
+    includeLockedLayers: Boolean(storedFilter?.includeLockedLayers ?? true),
+    includeFrozenLayers: Boolean(storedFilter?.includeFrozenLayers ?? false),
+    includeHiddenLayers: Boolean(storedFilter?.includeHiddenLayers ?? false),
+    includeXrefs: Boolean(storedFilter?.includeXrefs ?? false),
+    writeMissingUuidsToDictionary: Boolean(storedFilter?.writeMissingUuidsToDictionary ?? false),
   };
 
   app.get('/api/extraction-filter', requireBearerAuth, async (_req, res) => {
@@ -991,6 +995,8 @@ async function startServer() {
         includeXrefs: Boolean(bridge.data.includeXrefs ?? false),
         writeMissingUuidsToDictionary: Boolean(bridge.data.writeMissingUuidsToDictionary ?? false),
       };
+      store.getState().extractionFilter = currentExtractionFilter;
+      store.save();
       res.json({ filter: currentExtractionFilter, autoCadSynced: true });
       return;
     }
@@ -1018,6 +1024,8 @@ async function startServer() {
       writeMissingUuidsToDictionary: Boolean(body.writeMissingUuidsToDictionary ?? false),
     };
     currentExtractionFilter = nextFilter;
+    store.getState().extractionFilter = nextFilter;
+    store.save();
 
     const bridge = await callLocalAutoCadBridge<{
       filter?: typeof currentExtractionFilter;
@@ -1039,6 +1047,7 @@ async function startServer() {
       );
       state.documents[updatedPlan.document.id] = updatedPlan;
       state.activeDocumentId = updatedPlan.document.id;
+      store.save();
     }
 
     const log = appendLog({
@@ -1047,7 +1056,7 @@ async function startServer() {
       status: autoCadSynced ? 'SUCCESS' : 'INFO',
       details: autoCadSynced
         ? `Filter applied in AutoCAD (prefixes=[${nextFilter.layerPrefixes.join(', ')}], strict=${nextFilter.strictLayerPrefixFilter}, writeUuids=${nextFilter.writeMissingUuidsToDictionary}).`
-        : `Filter saved locally (prefixes=[${nextFilter.layerPrefixes.join(', ')}]); will apply on next AutoCAD connection.`,
+        : `Filter saved on disk (prefixes=[${nextFilter.layerPrefixes.join(', ')}]); will apply on next AutoCAD connection.`,
     });
 
     if (updatedPlan) {
@@ -1062,6 +1071,280 @@ async function startServer() {
       log,
     });
   });
+
+  // Plan Version History & Snapshot Comparison Endpoints (capped at 20 per document)
+  const MAX_SNAPSHOTS_PER_DOC = 20;
+
+  function computeSnapshotMetrics(plan: PlanDocument) {
+    const totalArea = plan.zones.reduce((sum, z) => sum + (Number.isFinite(z.area) ? z.area : 0), 0);
+    const weightedProgress =
+      totalArea > 0
+        ? plan.zones.reduce((sum, z) => sum + (z.area || 0) * (z.metadata.progress || 0), 0) / totalArea
+        : plan.zones.length > 0
+          ? plan.zones.reduce((sum, z) => sum + (z.metadata.progress || 0), 0) / plan.zones.length
+          : 0;
+    const completedCount = plan.zones.filter(
+      (z) => z.metadata.status === 'COMPLETED' || z.metadata.status === 'HANDED_OVER' || z.metadata.progress >= 100
+    ).length;
+    return {
+      zoneCount: plan.zones.length,
+      totalArea: Number(totalArea.toFixed(2)),
+      weightedProgress: Number(weightedProgress.toFixed(1)),
+      completedCount,
+    };
+  }
+
+  app.get('/api/snapshots', requireBearerAuth, (req, res) => {
+    const state = store.getState();
+    const docId = typeof req.query.documentId === 'string' && req.query.documentId.trim()
+      ? req.query.documentId.trim()
+      : getActivePlan().document.id;
+    const list = state.snapshots?.[docId] ?? [];
+    res.json(
+      list.map(({ plan: _omit, ...summary }) => summary)
+    );
+  });
+
+  app.get('/api/snapshots/:id', requireBearerAuth, (req, res) => {
+    const state = store.getState();
+    const docId = getActivePlan().document.id;
+    const list = state.snapshots?.[docId] ?? [];
+    const snap = list.find((s) => s.id === req.params.id);
+    if (!snap) {
+      res.status(404).json({ error: 'Snapshot not found.' });
+      return;
+    }
+    res.json(snap);
+  });
+
+  app.post('/api/snapshots', requireBearerAuth, (req, res) => {
+    const state = store.getState();
+    const plan = getActivePlan();
+    const { label, note } = (req.body ?? {}) as { label?: string; note?: string };
+    const cleanLabel =
+      typeof label === 'string' && label.trim()
+        ? label.trim().slice(0, 120)
+        : `Rev ${plan.document.revision} — ${new Date().toLocaleDateString('fr-FR')}`;
+    const cleanNote = typeof note === 'string' ? note.trim().slice(0, 400) : undefined;
+
+    const metrics = computeSnapshotMetrics(plan);
+    const snapshot = {
+      id: `snap-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      documentId: plan.document.id,
+      label: cleanLabel,
+      note: cleanNote,
+      createdAt: new Date().toISOString(),
+      documentRevision: plan.document.revision,
+      ...metrics,
+      plan: JSON.parse(JSON.stringify(plan)) as PlanDocument,
+    };
+
+    if (!state.snapshots) state.snapshots = {};
+    const existingList = state.snapshots[plan.document.id] ?? [];
+    state.snapshots[plan.document.id] = [snapshot, ...existingList].slice(0, MAX_SNAPSHOTS_PER_DOC);
+    store.save();
+
+    const log = appendLog({
+      direction: 'System',
+      action: 'SNAPSHOT_SAVED',
+      status: 'INFO',
+      details: `Saved plan snapshot "${cleanLabel}" (${metrics.zoneCount} zones, ${metrics.weightedProgress}%).`,
+    });
+    const { plan: _omit, ...summary } = snapshot;
+    res.status(201).json({ snapshot: summary, log });
+  });
+
+  app.post('/api/snapshots/:id/restore', requireBearerAuth, (req, res) => {
+    const state = store.getState();
+    const docId = getActivePlan().document.id;
+    const list = state.snapshots?.[docId] ?? [];
+    const snap = list.find((s) => s.id === req.params.id);
+    if (!snap) {
+      res.status(404).json({ error: 'Snapshot not found.' });
+      return;
+    }
+
+    const restored = JSON.parse(JSON.stringify(snap.plan)) as PlanDocument;
+    restored.document.revision = Math.max(restored.document.revision, getActivePlan().document.revision) + 1;
+    state.documents[docId] = restored;
+    store.save();
+
+    const log = appendLog({
+      direction: 'System',
+      action: 'SNAPSHOT_RESTORED',
+      status: 'SUCCESS',
+      details: `Restored plan snapshot "${snap.label}" (now Rev ${restored.document.revision}).`,
+    });
+    broadcast('plan:updated', { plan: restored, log });
+    res.json({ plan: restored, log });
+  });
+
+  app.delete('/api/snapshots/:id', requireBearerAuth, (req, res) => {
+    const state = store.getState();
+    const docId = getActivePlan().document.id;
+    const list = state.snapshots?.[docId] ?? [];
+    const next = list.filter((s) => s.id !== req.params.id);
+    if (next.length === list.length) {
+      res.status(404).json({ error: 'Snapshot not found.' });
+      return;
+    }
+    if (!state.snapshots) state.snapshots = {};
+    state.snapshots[docId] = next;
+    store.save();
+    res.json({ ok: true });
+  });
+
+  // Local Collaborative Workspace (free, offline-first dev alternative to cloud DB)
+  function ensureLocalProfiles() {
+    const state = store.getState();
+    if (!state.teamProfiles || state.teamProfiles.length === 0) {
+      state.teamProfiles = [
+        {
+          id: 'local-owner',
+          name: 'Administrateur local',
+          role: 'owner',
+          createdAt: new Date().toISOString(),
+        },
+      ];
+      state.activeProfileId = 'local-owner';
+      store.save();
+    }
+    return state.teamProfiles;
+  }
+
+  app.get('/api/local-workspace/profiles', requireBearerAuth, (_req, res) => {
+    const profiles = ensureLocalProfiles();
+    res.json({
+      profiles,
+      activeProfileId: store.getState().activeProfileId ?? profiles[0].id,
+      storageFile: '.kjl-data/workspace-store.json',
+    });
+  });
+
+  app.post('/api/local-workspace/profiles', requireBearerAuth, (req, res) => {
+    const state = store.getState();
+    const profiles = ensureLocalProfiles();
+    const { name, role } = (req.body ?? {}) as { name?: string; role?: string };
+    const cleanName = typeof name === 'string' ? name.trim().slice(0, 80) : '';
+    if (!cleanName) {
+      res.status(400).json({ error: 'Le nom du profil est requis.' });
+      return;
+    }
+    const cleanRole =
+      role === 'editor' || role === 'viewer' || role === 'owner' ? role : 'editor';
+    const profile = {
+      id: `prof-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: cleanName,
+      role: cleanRole as 'owner' | 'editor' | 'viewer',
+      createdAt: new Date().toISOString(),
+    };
+    state.teamProfiles = [...profiles, profile];
+    store.save();
+    res.status(201).json({ profile, profiles: state.teamProfiles });
+  });
+
+  app.post('/api/local-workspace/profiles/select', requireBearerAuth, (req, res) => {
+    const state = store.getState();
+    const profiles = ensureLocalProfiles();
+    const { id } = (req.body ?? {}) as { id?: string };
+    if (!id || !profiles.some((p) => p.id === id)) {
+      res.status(404).json({ error: 'Profil introuvable.' });
+      return;
+    }
+    state.activeProfileId = id;
+    store.save();
+    res.json({ activeProfileId: id });
+  });
+
+  app.delete('/api/local-workspace/profiles/:id', requireBearerAuth, (req, res) => {
+    const state = store.getState();
+    const profiles = ensureLocalProfiles();
+    const target = profiles.find((p) => p.id === req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'Profil introuvable.' });
+      return;
+    }
+    if (target.id === 'local-owner') {
+      res.status(400).json({ error: 'Le profil administrateur principal ne peut pas être supprimé.' });
+      return;
+    }
+    state.teamProfiles = profiles.filter((p) => p.id !== req.params.id);
+    if (state.activeProfileId === req.params.id) {
+      state.activeProfileId = 'local-owner';
+    }
+    store.save();
+    res.json({ profiles: state.teamProfiles, activeProfileId: state.activeProfileId });
+  });
+
+  app.get('/api/local-workspace/export', requireBearerAuth, (_req, res) => {
+    const state = store.getState();
+    const activePlan = getActivePlan();
+    const bundle = {
+      format: 'KJL_LOCAL_WORKSPACE_V1',
+      exportedAt: new Date().toISOString(),
+      activePlan,
+      snapshots: state.snapshots?.[activePlan.document.id] ?? [],
+      extractionFilter: currentExtractionFilter,
+      teamProfiles: ensureLocalProfiles(),
+    };
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="kjl-workspace-${activePlan.document.id.replace(/[^a-zA-Z0-9_-]/g, '_')}.json"`
+    );
+    res.send(JSON.stringify(bundle, null, 2));
+  });
+
+  app.post('/api/local-workspace/import', requireBearerAuth, (req, res) => {
+    const state = store.getState();
+    const body = (req.body ?? {}) as {
+      format?: string;
+      activePlan?: Partial<PlanDocument>;
+      snapshots?: Array<Record<string, unknown>>;
+      extractionFilter?: typeof currentExtractionFilter;
+      teamProfiles?: Array<{ id: string; name: string; role: 'owner' | 'editor' | 'viewer'; createdAt: string }>;
+    };
+    if (body.format !== 'KJL_LOCAL_WORKSPACE_V1' || !body.activePlan || !Array.isArray(body.activePlan.zones)) {
+      res.status(400).json({ error: 'Fichier de workspace local invalide (format attendu : KJL_LOCAL_WORKSPACE_V1).' });
+      return;
+    }
+
+    const normalized = normalizeImportedPlan(body.activePlan, body.activePlan.document?.sourceType ?? 'IMPORTED_JSON');
+    state.documents[normalized.document.id] = normalized;
+    state.activeDocumentId = normalized.document.id;
+
+    if (Array.isArray(body.snapshots)) {
+      if (!state.snapshots) state.snapshots = {};
+      state.snapshots[normalized.document.id] = body.snapshots.slice(0, MAX_SNAPSHOTS_PER_DOC) as unknown as typeof state.snapshots[string];
+    }
+    if (body.extractionFilter && Array.isArray(body.extractionFilter.layerPrefixes)) {
+      currentExtractionFilter = {
+        layerPrefixes: body.extractionFilter.layerPrefixes.slice(0, 20),
+        strictLayerPrefixFilter: Boolean(body.extractionFilter.strictLayerPrefixFilter ?? true),
+        includeLockedLayers: Boolean(body.extractionFilter.includeLockedLayers ?? true),
+        includeFrozenLayers: Boolean(body.extractionFilter.includeFrozenLayers ?? false),
+        includeHiddenLayers: Boolean(body.extractionFilter.includeHiddenLayers ?? false),
+        includeXrefs: Boolean(body.extractionFilter.includeXrefs ?? false),
+        writeMissingUuidsToDictionary: Boolean(body.extractionFilter.writeMissingUuidsToDictionary ?? false),
+      };
+      state.extractionFilter = currentExtractionFilter;
+    }
+    if (Array.isArray(body.teamProfiles) && body.teamProfiles.length > 0) {
+      state.teamProfiles = body.teamProfiles.slice(0, 50);
+    }
+    store.save();
+
+    const log = appendLog({
+      direction: 'System',
+      action: 'LOCAL_WORKSPACE_IMPORTED',
+      status: 'SUCCESS',
+      details: `Imported local workspace bundle for ${normalized.document.name} (${normalized.zones.length} zones).`,
+    });
+    broadcast('plan:updated', { plan: normalized, log });
+    res.json({ plan: normalized, log });
+  });
+
+
 
   app.post('/api/zoom/:uuid', requireBearerAuth, async (req, res) => {
     const zone = getActivePlan().zones.find((z) => z.uuid === req.params.uuid);

@@ -1,17 +1,23 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BoxSelect,
+  Compass,
   Grid,
+  Hand,
   Maximize2,
   Minimize2,
   RotateCcw,
   Ruler,
   Tag,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import { t } from '../i18n/translations';
 import type {
   BackgroundEntity,
+  BoundingBox,
+  DeltaHighlightMap,
   PlanDocument,
   Point2D,
   VisualPreferences,
@@ -19,6 +25,9 @@ import type {
 } from '../types/cad';
 import { buildDynamicLegend, resolveZoneVisualStyle } from '../utils/symbology';
 import { DynamicLegend } from './DynamicLegend';
+
+type ViewerTool = 'pan' | 'select' | 'measure';
+type MeasureSubMode = 'distance' | 'area';
 
 interface SvgPlanViewerProps {
   plan: PlanDocument;
@@ -28,11 +37,15 @@ interface SvgPlanViewerProps {
   hoveredId: string | null;
   onHoverZone: (uuid: string | null) => void;
   onSelectZone: (uuid: string | null, multi: boolean) => void;
+  onSelectMultipleZones?: (uuids: string[], additive: boolean) => void;
   prefs: VisualPreferences;
   onToggleLegendVisible: () => void;
   backgroundOpacity: number;
   darkMode: boolean;
   focusZoneTrigger?: { uuid: string; nonce: number } | null;
+  focusBoundsTrigger?: { bbox: BoundingBox; nonce: number } | null;
+  deltaHighlights?: DeltaHighlightMap;
+  onClearDeltaHighlights?: () => void;
 }
 
 interface ViewBoxRect {
@@ -40,6 +53,22 @@ interface ViewBoxRect {
   y: number;
   w: number;
   h: number;
+}
+
+function computePolygonMetrics(pts: Point2D[]): { area: number; perimeter: number } {
+  if (pts.length < 2) return { area: 0, perimeter: 0 };
+  let perimeter = 0;
+  for (let i = 0; i < pts.length - 1; i++) {
+    perimeter += Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
+  }
+  if (pts.length < 3) return { area: 0, perimeter };
+  perimeter += Math.hypot(pts[0].x - pts[pts.length - 1].x, pts[0].y - pts[pts.length - 1].y);
+  let sum = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const j = (i + 1) % pts.length;
+    sum += pts[i].x * pts[j].y - pts[j].x * pts[i].y;
+  }
+  return { area: Math.abs(sum) / 2, perimeter };
 }
 
 export function SvgPlanViewer({
@@ -50,15 +79,20 @@ export function SvgPlanViewer({
   hoveredId,
   onHoverZone,
   onSelectZone,
+  onSelectMultipleZones,
   prefs,
   onToggleLegendVisible,
   backgroundOpacity,
   darkMode,
   focusZoneTrigger,
+  focusBoundsTrigger,
+  deltaHighlights,
+  onClearDeltaHighlights,
 }: SvgPlanViewerProps) {
   const lang = prefs.language;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const minimapRef = useRef<SVGSVGElement | null>(null);
 
   const initialVb: ViewBoxRect = {
     x: plan.viewBox.minX,
@@ -71,8 +105,13 @@ export function SvgPlanViewer({
   const [showGrid, setShowGrid] = useState(true);
   const [showLabels, setShowLabels] = useState(true);
   const [showAreaLabels, setShowAreaLabels] = useState(false);
-  const [rulerActive, setRulerActive] = useState(false);
+  const [showMinimap, setShowMinimap] = useState(true);
+  const [showDeltaOverlay, setShowDeltaOverlay] = useState(true);
+  const [tool, setTool] = useState<ViewerTool>('pan');
+  const [measureMode, setMeasureMode] = useState<MeasureSubMode>('distance');
   const [rulerPts, setRulerPts] = useState<Point2D[]>([]);
+  const [marqueeStart, setMarqueeStart] = useState<Point2D | null>(null);
+  const [marqueeEnd, setMarqueeEnd] = useState<Point2D | null>(null);
   const [hiddenLegendKeys, setHiddenLegendKeys] = useState<Set<string>>(() => new Set());
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [cursorWcs, setCursorWcs] = useState<Point2D | null>(null);
@@ -91,6 +130,8 @@ export function SvgPlanViewer({
     startY: 0,
     startVb: initialVb,
   });
+
+  const minimapDragRef = useRef(false);
 
   useEffect(() => {
     setVb({
@@ -124,6 +165,30 @@ export function SvgPlanViewer({
       h: finalH,
     });
   }, [focusZoneTrigger, plan.zones, plan.viewBox.width, plan.viewBox.height]);
+
+  // Zoom smoothly to lot / selection bounding box
+  useEffect(() => {
+    if (!focusBoundsTrigger) return;
+    const { minX, minY, maxX, maxY } = focusBoundsTrigger.bbox;
+    const rawW = Math.max(12, (maxX - minX) * 1.28);
+    const rawH = Math.max(10, (maxY - minY) * 1.28);
+    const svgEl = svgRef.current;
+    const rect = svgEl?.getBoundingClientRect();
+    const aspect =
+      rect && rect.height > 0
+        ? rect.width / rect.height
+        : plan.viewBox.width / Math.max(1, plan.viewBox.height);
+    const finalW = Math.max(rawW, rawH * aspect);
+    const finalH = finalW / aspect;
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+    setVb({
+      x: cx - finalW / 2,
+      y: -cy - finalH / 2,
+      w: finalW,
+      h: finalH,
+    });
+  }, [focusBoundsTrigger, plan.viewBox.width, plan.viewBox.height]);
 
   const fitToPlan = useCallback(() => {
     setVb({
@@ -193,12 +258,38 @@ export function SvgPlanViewer({
     [zoomAtFactor]
   );
 
+  const legendEntries = useMemo(
+    () => buildDynamicLegend(visibleZones, prefs.symbologyMode, plan, prefs, darkMode),
+    [visibleZones, prefs, plan, darkMode]
+  );
+
+  const displayedZones = useMemo(() => {
+    if (hiddenLegendKeys.size === 0) return visibleZones;
+    return visibleZones.filter((z) => {
+      const style = resolveZoneVisualStyle(z, prefs.symbologyMode, plan, prefs, darkMode);
+      return !hiddenLegendKeys.has(style.key);
+    });
+  }, [visibleZones, hiddenLegendKeys, prefs, plan, darkMode]);
+
   const handlePointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
     if (e.button !== 0 && e.button !== 1) return;
-    if (rulerActive && e.button === 0) {
+    if (tool === 'measure' && e.button === 0) {
       const pt = clientToWcs(e.clientX, e.clientY);
       if (pt) {
-        setRulerPts((prev) => (prev.length >= 2 ? [pt] : [...prev, pt]));
+        if (measureMode === 'distance') {
+          setRulerPts((prev) => (prev.length >= 2 ? [pt] : [...prev, pt]));
+        } else {
+          setRulerPts((prev) => [...prev, pt]);
+        }
+      }
+      return;
+    }
+    if (tool === 'select' && e.button === 0) {
+      const pt = clientToWcs(e.clientX, e.clientY);
+      if (pt) {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        setMarqueeStart(pt);
+        setMarqueeEnd(pt);
       }
       return;
     }
@@ -221,6 +312,10 @@ export function SvgPlanViewer({
     if (wcs) {
       setCursorWcs(wcs);
       setTooltipPos({ x: e.clientX - rect.left, y: e.clientY - rect.top });
+      if (tool === 'select' && marqueeStart) {
+        setMarqueeEnd(wcs);
+        return;
+      }
     }
 
     if (!dragRef.current.dragging) return;
@@ -244,6 +339,41 @@ export function SvgPlanViewer({
   };
 
   const handlePointerUp = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (tool === 'select' && marqueeStart && marqueeEnd) {
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      const minX = Math.min(marqueeStart.x, marqueeEnd.x);
+      const maxX = Math.max(marqueeStart.x, marqueeEnd.x);
+      const minY = Math.min(marqueeStart.y, marqueeEnd.y);
+      const maxY = Math.max(marqueeStart.y, marqueeEnd.y);
+      const isBox = Math.abs(maxX - minX) > 0.3 || Math.abs(maxY - minY) > 0.3;
+      if (isBox) {
+        const matched = displayedZones
+          .filter((z) => {
+            const b = z.boundingBox;
+            const intersects = b.maxX >= minX && b.minX <= maxX && b.maxY >= minY && b.minY <= maxY;
+            const centroidIn =
+              z.centroid.x >= minX &&
+              z.centroid.x <= maxX &&
+              z.centroid.y >= minY &&
+              z.centroid.y <= maxY;
+            return intersects || centroidIn;
+          })
+          .map((z) => z.uuid);
+        if (onSelectMultipleZones) {
+          onSelectMultipleZones(matched, e.shiftKey || e.metaKey || e.ctrlKey);
+        } else if (matched.length > 0) {
+          onSelectZone(matched[0], false);
+        }
+      }
+      setMarqueeStart(null);
+      setMarqueeEnd(null);
+      return;
+    }
+
     if (dragRef.current.dragging) {
       try {
         e.currentTarget.releasePointerCapture(e.pointerId);
@@ -254,6 +384,25 @@ export function SvgPlanViewer({
     }
   };
 
+  const panFromMinimap = useCallback(
+    (clientX: number, clientY: number) => {
+      const mmEl = minimapRef.current;
+      if (!mmEl) return;
+      const rect = mmEl.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) return;
+      const relX = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+      const relY = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
+      const targetSvgX = plan.viewBox.minX + relX * plan.viewBox.width;
+      const targetSvgY = plan.viewBox.minY + relY * plan.viewBox.height;
+      setVb((prev) => ({
+        ...prev,
+        x: targetSvgX - prev.w / 2,
+        y: targetSvgY - prev.h / 2,
+      }));
+    },
+    [plan.viewBox]
+  );
+
   const toggleFullscreen = () => {
     if (!containerRef.current) return;
     if (!document.fullscreenElement) {
@@ -262,19 +411,6 @@ export function SvgPlanViewer({
       document.exitFullscreen().then(() => setIsFullscreen(false)).catch(() => {});
     }
   };
-
-  const legendEntries = useMemo(
-    () => buildDynamicLegend(visibleZones, prefs.symbologyMode, plan, prefs, darkMode),
-    [visibleZones, prefs, plan, darkMode]
-  );
-
-  const displayedZones = useMemo(() => {
-    if (hiddenLegendKeys.size === 0) return visibleZones;
-    return visibleZones.filter((z) => {
-      const style = resolveZoneVisualStyle(z, prefs.symbologyMode, plan, prefs, darkMode);
-      return !hiddenLegendKeys.has(style.key);
-    });
-  }, [visibleZones, hiddenLegendKeys, prefs, plan, darkMode]);
 
   const zoomRatio = Number((plan.viewBox.width / vb.w).toFixed(2));
   const hoveredZone = hoveredId ? displayedZones.find((z) => z.uuid === hoveredId) ?? null : null;
@@ -288,10 +424,36 @@ export function SvgPlanViewer({
   const gridStep = rawStep / pow10 > 5 ? pow10 * 5 : rawStep / pow10 > 2 ? pow10 * 2 : pow10;
   const scaleBarUnits = gridStep;
   const strokeScale = Math.max(0.18, vb.w * 0.0022);
+  const unitLabel = plan.zones[0]?.measurementUnit ?? 'm';
 
   const rulerDist =
-    rulerPts.length === 2
+    measureMode === 'distance' && rulerPts.length === 2
       ? Math.hypot(rulerPts[1].x - rulerPts[0].x, rulerPts[1].y - rulerPts[0].y)
+      : null;
+
+  const polyMetrics = useMemo(
+    () => (measureMode === 'area' ? computePolygonMetrics(rulerPts) : { area: 0, perimeter: 0 }),
+    [measureMode, rulerPts]
+  );
+
+  const deltaStats = useMemo(() => {
+    if (!deltaHighlights) return { total: 0, added: 0, updated: 0 };
+    const values = Object.values(deltaHighlights);
+    return {
+      total: values.length,
+      added: values.filter((v) => v === 'added').length,
+      updated: values.filter((v) => v === 'updated').length,
+    };
+  }, [deltaHighlights]);
+
+  const marqueeRect =
+    marqueeStart && marqueeEnd
+      ? {
+          x: Math.min(marqueeStart.x, marqueeEnd.x),
+          y: -Math.max(marqueeStart.y, marqueeEnd.y),
+          w: Math.abs(marqueeEnd.x - marqueeStart.x),
+          h: Math.abs(marqueeEnd.y - marqueeStart.y),
+        }
       : null;
 
   return (
@@ -300,18 +462,55 @@ export function SvgPlanViewer({
       className="relative flex-1 h-full overflow-hidden bg-slate-50 dark:bg-[#0B1120] select-none"
     >
       {/* Top-Left Plan Header Strip */}
-      <div className="absolute top-3 left-3 z-10 flex items-center gap-2 px-3 py-1.5 rounded-md bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-800 text-xs">
-        <span className="font-medium text-slate-900 dark:text-slate-100">
-          {plan.projectName}
-        </span>
-        <span className="text-slate-300 dark:text-slate-700">·</span>
-        <span className="font-mono text-slate-500 dark:text-slate-400">
-          WCS ({plan.document.units})
-        </span>
-        <span className="text-slate-300 dark:text-slate-700">·</span>
-        <span className="font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-          Rev {plan.document.revision}
-        </span>
+      <div className="absolute top-3 left-3 z-10 flex flex-col gap-1.5 items-start">
+        <div className="flex items-center gap-2 px-3 py-1.5 rounded-md bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-800 text-xs">
+          <span className="font-medium text-slate-900 dark:text-slate-100">
+            {plan.projectName}
+          </span>
+          <span className="text-slate-300 dark:text-slate-700">·</span>
+          <span className="font-mono text-slate-500 dark:text-slate-400">
+            WCS ({plan.document.units})
+          </span>
+          <span className="text-slate-300 dark:text-slate-700">·</span>
+          <span className="font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+            Rev {plan.document.revision}
+          </span>
+        </div>
+
+        {/* Delta Sync Highlight Indicator */}
+        {deltaStats.total > 0 && (
+          <div className="flex items-center gap-2 px-2.5 py-1 rounded-md bg-amber-50/95 dark:bg-amber-950/90 border border-amber-300 dark:border-amber-700 text-[11px] font-mono text-amber-900 dark:text-amber-200">
+            <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
+            <span>
+              {lang === 'fr'
+                ? `Delta synchro : +${deltaStats.added} / ~${deltaStats.updated}`
+                : `Sync delta: +${deltaStats.added} / ~${deltaStats.updated}`}
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowDeltaOverlay((v) => !v)}
+              className="underline cursor-pointer text-amber-800 dark:text-amber-300"
+            >
+              {showDeltaOverlay
+                ? lang === 'fr'
+                  ? 'Masquer'
+                  : 'Hide'
+                : lang === 'fr'
+                  ? 'Afficher'
+                  : 'Show'}
+            </button>
+            {onClearDeltaHighlights && (
+              <button
+                type="button"
+                onClick={onClearDeltaHighlights}
+                title={lang === 'fr' ? 'Effacer la surbrillance' : 'Clear highlight'}
+                className="p-0.5 hover:bg-amber-200/60 dark:hover:bg-amber-800/60 rounded cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Top-Right Viewport Controls */}
@@ -339,6 +538,59 @@ export function SvgPlanViewer({
           className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 cursor-pointer"
         >
           <RotateCcw className="w-4 h-4" />
+        </button>
+        <span className="w-px h-4 bg-slate-200 dark:bg-slate-800 mx-0.5" />
+        <button
+          type="button"
+          onClick={() => {
+            setTool('pan');
+            setRulerPts([]);
+            setMarqueeStart(null);
+            setMarqueeEnd(null);
+          }}
+          title={lang === 'fr' ? 'Déplacer / Sélection simple' : 'Pan / Select'}
+          className={`p-1.5 rounded cursor-pointer ${
+            tool === 'pan'
+              ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300'
+              : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-400'
+          }`}
+        >
+          <Hand className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setTool((cur) => (cur === 'select' ? 'pan' : 'select'));
+            setRulerPts([]);
+          }}
+          title={lang === 'fr' ? 'Sélection multiple par rectangle (lasso)' : 'Box / marquee multi-select'}
+          className={`p-1.5 rounded cursor-pointer ${
+            tool === 'select'
+              ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300'
+              : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-400'
+          }`}
+        >
+          <BoxSelect className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setTool((cur) => {
+              if (cur === 'measure') {
+                setRulerPts([]);
+                return 'pan';
+              }
+              return 'measure';
+            });
+          }}
+          title={t(lang, 'rulerTool')}
+          className={`p-1.5 rounded cursor-pointer ${
+            tool === 'measure'
+              ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
+              : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-400'
+          }`}
+        >
+          <Ruler className="w-4 h-4" />
         </button>
         <span className="w-px h-4 bg-slate-200 dark:bg-slate-800 mx-0.5" />
         <button
@@ -379,20 +631,15 @@ export function SvgPlanViewer({
         </button>
         <button
           type="button"
-          onClick={() => {
-            setRulerActive((r) => {
-              if (r) setRulerPts([]);
-              return !r;
-            });
-          }}
-          title={t(lang, 'rulerTool')}
+          onClick={() => setShowMinimap((m) => !m)}
+          title={lang === 'fr' ? 'Afficher / masquer la minimap' : 'Toggle minimap'}
           className={`p-1.5 rounded cursor-pointer ${
-            rulerActive
-              ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
+            showMinimap
+              ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300'
               : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-400'
           }`}
         >
-          <Ruler className="w-4 h-4" />
+          <Compass className="w-4 h-4" />
         </button>
         <button
           type="button"
@@ -409,7 +656,9 @@ export function SvgPlanViewer({
         ref={svgRef}
         viewBox={`${vb.x} ${vb.y} ${vb.w} ${vb.h}`}
         className={`w-full h-full touch-none ${
-          rulerActive ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'
+          tool === 'measure' || tool === 'select'
+            ? 'cursor-crosshair'
+            : 'cursor-grab active:cursor-grabbing'
         }`}
         onWheel={handleWheel}
         onPointerDown={handlePointerDown}
@@ -420,7 +669,7 @@ export function SvgPlanViewer({
           setCursorWcs(null);
         }}
         onClick={(e) => {
-          if (!rulerActive && !dragRef.current.moved && e.target === svgRef.current) {
+          if (tool === 'pan' && !dragRef.current.moved && e.target === svgRef.current) {
             onSelectZone(null, false);
           }
         }}
@@ -521,17 +770,22 @@ export function SvgPlanViewer({
           {displayedZones.map((zone) => {
             const isSelected = selectedIds.has(zone.uuid);
             const isHovered = hoveredId === zone.uuid;
+            const deltaKind = showDeltaOverlay ? deltaHighlights?.[zone.uuid] : undefined;
             const style = resolveZoneVisualStyle(zone, prefs.symbologyMode, plan, prefs, darkMode);
             const hasAnomaly =
               zone.validationStatus === 'ANOMALY' ||
               (zone.anomalies?.some((a) => !a.resolved && a.severity === 'critical') ?? false);
             const strokeHex = isSelected
               ? '#0284C7'
-              : isHovered
-                ? '#0EA5E9'
-                : hasAnomaly
-                  ? '#DC2626'
-                  : style.strokeHex;
+              : deltaKind === 'added'
+                ? '#10B981'
+                : deltaKind === 'updated'
+                  ? '#F59E0B'
+                  : isHovered
+                    ? '#0EA5E9'
+                    : hasAnomaly
+                      ? '#DC2626'
+                      : style.strokeHex;
 
             return (
               <g key={zone.uuid}>
@@ -543,28 +797,49 @@ export function SvgPlanViewer({
                   d={zone.geometry.d}
                   fillRule={zone.geometry.fillRule}
                   fill={style.fillHex}
-                  fillOpacity={isSelected ? 0.85 : isHovered ? 0.78 : 0.65}
+                  fillOpacity={isSelected ? 0.85 : isHovered ? 0.78 : deltaKind ? 0.82 : 0.65}
                   stroke={strokeHex}
-                  strokeDasharray={hasAnomaly && !isSelected ? `${strokeScale * 2} ${strokeScale}` : undefined}
+                  strokeDasharray={
+                    hasAnomaly && !isSelected && !deltaKind
+                      ? `${strokeScale * 2} ${strokeScale}`
+                      : deltaKind === 'added'
+                        ? `${strokeScale * 2.5} ${strokeScale * 1.1}`
+                        : undefined
+                  }
                   strokeWidth={
                     isSelected
                       ? strokeScale * 2.3
-                      : isHovered
-                        ? strokeScale * 1.6
-                        : hasAnomaly
-                          ? strokeScale * 1.25
-                          : strokeScale * 0.7
+                      : deltaKind
+                        ? strokeScale * 2.4
+                        : isHovered
+                          ? strokeScale * 1.6
+                          : hasAnomaly
+                            ? strokeScale * 1.25
+                            : strokeScale * 0.7
                   }
                   className="transition-opacity duration-150 cursor-pointer"
                   onMouseEnter={() => onHoverZone(zone.uuid)}
                   onMouseLeave={() => onHoverZone(null)}
                   onClick={(e) => {
-                    if (rulerActive) return;
+                    if (tool !== 'pan') return;
                     e.stopPropagation();
                     if (dragRef.current.moved) return;
                     onSelectZone(zone.uuid, e.shiftKey || e.metaKey || e.ctrlKey);
                   }}
                 />
+                {deltaKind && (
+                  <circle
+                    cx={zone.centroid.x}
+                    cy={-zone.centroid.y}
+                    r={strokeScale * 4.5}
+                    fill="none"
+                    stroke={deltaKind === 'added' ? '#10B981' : '#F59E0B'}
+                    strokeWidth={strokeScale * 0.9}
+                    pointerEvents="none"
+                    className="animate-ping"
+                    style={{ transformOrigin: `${zone.centroid.x}px ${-zone.centroid.y}px` }}
+                  />
+                )}
                 {showLabels && (
                   <g pointerEvents="none">
                     <text
@@ -605,21 +880,34 @@ export function SvgPlanViewer({
           })}
         </g>
 
-        {/* WCS Distance Ruler Overlay */}
-        {rulerActive && rulerPts.length > 0 && (
+        {/* Marquee Multi-Select Box */}
+        {marqueeRect && (
+          <rect
+            x={marqueeRect.x}
+            y={marqueeRect.y}
+            width={marqueeRect.w}
+            height={marqueeRect.h}
+            fill="rgba(2, 132, 199, 0.14)"
+            stroke="#0284C7"
+            strokeWidth={strokeScale * 1.1}
+            strokeDasharray={`${strokeScale * 3} ${strokeScale * 1.5}`}
+            pointerEvents="none"
+          />
+        )}
+
+        {/* WCS Distance / Area Measure Overlay */}
+        {tool === 'measure' && rulerPts.length > 0 && (
           <g pointerEvents="none">
-            {rulerPts.map((pt, i) => (
-              <circle
-                key={i}
-                cx={pt.x}
-                cy={-pt.y}
-                r={strokeScale * 2.2}
-                fill="#D97706"
-                stroke="#FFFFFF"
-                strokeWidth={strokeScale * 0.6}
+            {measureMode === 'area' && rulerPts.length >= 3 && (
+              <polygon
+                points={rulerPts.map((p) => `${p.x},${-p.y}`).join(' ')}
+                fill="rgba(217, 119, 6, 0.18)"
+                stroke="#D97706"
+                strokeWidth={strokeScale * 1.1}
+                strokeDasharray={`${strokeScale * 2.5} ${strokeScale * 1.2}`}
               />
-            ))}
-            {rulerPts.length === 2 && (
+            )}
+            {measureMode === 'distance' && rulerPts.length === 2 && (
               <line
                 x1={rulerPts[0].x}
                 y1={-rulerPts[0].y}
@@ -630,31 +918,89 @@ export function SvgPlanViewer({
                 strokeDasharray={`${strokeScale * 3} ${strokeScale * 1.5}`}
               />
             )}
+            {measureMode === 'area' && rulerPts.length === 2 && (
+              <line
+                x1={rulerPts[0].x}
+                y1={-rulerPts[0].y}
+                x2={rulerPts[1].x}
+                y2={-rulerPts[1].y}
+                stroke="#D97706"
+                strokeWidth={strokeScale * 1.1}
+                strokeDasharray={`${strokeScale * 2.5} ${strokeScale * 1.2}`}
+              />
+            )}
+            {rulerPts.map((pt, i) => (
+              <circle
+                key={i}
+                cx={pt.x}
+                cy={-pt.y}
+                r={strokeScale * 2.1}
+                fill="#D97706"
+                stroke="#FFFFFF"
+                strokeWidth={strokeScale * 0.6}
+              />
+            ))}
           </g>
         )}
       </svg>
 
-      {/* Ruler Readout */}
-      {rulerActive && (
-        <div className="absolute top-14 right-3 z-10 px-3 py-1.5 rounded-md bg-amber-50 dark:bg-amber-950/90 border border-amber-200 dark:border-amber-800 text-xs font-mono text-amber-900 dark:text-amber-200 flex items-center gap-3">
-          {rulerDist !== null ? (
-            <>
+      {/* Active Tool Readout (Measure / Marquee) */}
+      {tool === 'measure' && (
+        <div className="absolute top-14 right-3 z-10 px-3 py-1.5 rounded-md bg-amber-50 dark:bg-amber-950/95 border border-amber-200 dark:border-amber-800 text-xs font-mono text-amber-900 dark:text-amber-200 flex items-center gap-2.5 flex-wrap">
+          <div className="inline-flex rounded border border-amber-300 dark:border-amber-700 overflow-hidden text-[11px]">
+            <button
+              type="button"
+              onClick={() => {
+                setMeasureMode('distance');
+                setRulerPts([]);
+              }}
+              className={`px-2 py-0.5 cursor-pointer ${
+                measureMode === 'distance'
+                  ? 'bg-amber-600 text-white font-semibold'
+                  : 'bg-white/60 dark:bg-amber-900/40'
+              }`}
+            >
+              {lang === 'fr' ? 'Distance' : 'Distance'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMeasureMode('area');
+                setRulerPts([]);
+              }}
+              className={`px-2 py-0.5 cursor-pointer ${
+                measureMode === 'area'
+                  ? 'bg-amber-600 text-white font-semibold'
+                  : 'bg-white/60 dark:bg-amber-900/40'
+              }`}
+            >
+              {lang === 'fr' ? 'Surface' : 'Area'}
+            </button>
+          </div>
+
+          {measureMode === 'distance' ? (
+            rulerDist !== null ? (
               <span>
-                D = {rulerDist.toFixed(3)} {plan.zones[0]?.measurementUnit ?? 'm'}
-              </span>
-              <span className="text-amber-600/70">·</span>
-              <span>
-                ΔX {Math.abs(rulerPts[1].x - rulerPts[0].x).toFixed(2)} · ΔY{' '}
+                D = {rulerDist.toFixed(3)} {unitLabel} · ΔX{' '}
+                {Math.abs(rulerPts[1].x - rulerPts[0].x).toFixed(2)} · ΔY{' '}
                 {Math.abs(rulerPts[1].y - rulerPts[0].y).toFixed(2)}
               </span>
-            </>
+            ) : (
+              <span>{lang === 'fr' ? 'Cliquez 2 points' : 'Click 2 points'}</span>
+            )
+          ) : rulerPts.length >= 3 ? (
+            <span>
+              S = {polyMetrics.area.toFixed(2)} {unitLabel}² · P = {polyMetrics.perimeter.toFixed(2)}{' '}
+              {unitLabel} ({rulerPts.length} pts)
+            </span>
           ) : (
             <span>
               {lang === 'fr'
-                ? 'Cliquez 2 points sur le plan WCS'
-                : 'Click 2 points on WCS plan'}
+                ? `Cliquez ${3 - rulerPts.length} pt(s) min.`
+                : `Click ${3 - rulerPts.length} more pt(s)`}
             </span>
           )}
+
           {rulerPts.length > 0 && (
             <button
               type="button"
@@ -667,8 +1013,16 @@ export function SvgPlanViewer({
         </div>
       )}
 
+      {tool === 'select' && (
+        <div className="absolute top-14 right-3 z-10 px-3 py-1.5 rounded-md bg-sky-50 dark:bg-sky-950/95 border border-sky-200 dark:border-sky-800 text-xs text-sky-900 dark:text-sky-200">
+          {lang === 'fr'
+            ? 'Glissez pour sélectionner plusieurs zones (Shift pour ajouter)'
+            : 'Drag a box to multi-select zones (Shift to add)'}
+        </div>
+      )}
+
       {/* Hover Inspector Tooltip */}
-      {hoveredZone && tooltipPos && !dragRef.current.dragging && (
+      {hoveredZone && tooltipPos && !dragRef.current.dragging && !marqueeRect && (
         <div
           className="pointer-events-none absolute z-20 px-3 py-2 rounded-md bg-slate-900/95 text-white border border-slate-700 text-xs shadow-sm max-w-[270px]"
           style={{
@@ -699,7 +1053,7 @@ export function SvgPlanViewer({
         <span>Zoom {zoomRatio}×</span>
         <span className="text-slate-300 dark:text-slate-700">|</span>
         <span>
-          Grid {scaleBarUnits} {plan.zones[0]?.measurementUnit ?? 'm'}
+          Grid {scaleBarUnits} {unitLabel}
         </span>
         {cursorWcs && (
           <>
@@ -710,6 +1064,83 @@ export function SvgPlanViewer({
           </>
         )}
       </div>
+
+      {/* Interactive Minimap (Bottom-Left above scale bar) */}
+      {showMinimap && (
+        <div className="absolute bottom-14 left-3 z-10 rounded-md overflow-hidden bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-800 shadow-sm w-[184px]">
+          <div className="flex items-center justify-between px-2 py-1 border-b border-slate-200 dark:border-slate-800 text-[10px] font-mono text-slate-500 dark:text-slate-400">
+            <span>MINIMAP</span>
+            <button
+              type="button"
+              onClick={fitToPlan}
+              className="hover:text-sky-600 cursor-pointer"
+              title="Reset view"
+            >
+              1:1
+            </button>
+          </div>
+          <svg
+            ref={minimapRef}
+            viewBox={`${plan.viewBox.minX} ${plan.viewBox.minY} ${plan.viewBox.width} ${plan.viewBox.height}`}
+            className="w-full h-[108px] block cursor-crosshair bg-slate-100/70 dark:bg-slate-950/80"
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              minimapDragRef.current = true;
+              e.currentTarget.setPointerCapture(e.pointerId);
+              panFromMinimap(e.clientX, e.clientY);
+            }}
+            onPointerMove={(e) => {
+              if (!minimapDragRef.current) return;
+              panFromMinimap(e.clientX, e.clientY);
+            }}
+            onPointerUp={(e) => {
+              if (minimapDragRef.current) {
+                minimapDragRef.current = false;
+                try {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                } catch {
+                  // ignore
+                }
+              }
+            }}
+          >
+            {displayedZones.map((z) => {
+              const isSel = selectedIds.has(z.uuid);
+              const dKind = showDeltaOverlay ? deltaHighlights?.[z.uuid] : undefined;
+              return (
+                <path
+                  key={z.uuid}
+                  d={z.geometry.d}
+                  fillRule={z.geometry.fillRule}
+                  fill={
+                    isSel
+                      ? '#0284C7'
+                      : dKind === 'added'
+                        ? '#10B981'
+                        : dKind === 'updated'
+                          ? '#F59E0B'
+                          : darkMode
+                            ? '#475569'
+                            : '#94A3B8'
+                  }
+                  fillOpacity={isSel || dKind ? 0.9 : 0.6}
+                  stroke="none"
+                />
+              );
+            })}
+            <rect
+              x={vb.x}
+              y={vb.y}
+              width={vb.w}
+              height={vb.h}
+              fill="rgba(2, 132, 199, 0.14)"
+              stroke="#0284C7"
+              strokeWidth={Math.max(plan.viewBox.width * 0.012, 0.5)}
+              pointerEvents="none"
+            />
+          </svg>
+        </div>
+      )}
 
       {/* Bottom-Right Automatic Dynamic Legend */}
       <DynamicLegend
@@ -731,3 +1162,4 @@ export function SvgPlanViewer({
     </div>
   );
 }
+

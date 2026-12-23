@@ -22,8 +22,10 @@ import {
   type DocumentSummary,
 } from './services/bridgeClient';
 import type {
+  BoundingBox,
   ClassificationRule,
   ConflictRecord,
+  DeltaHighlightMap,
   PlanDelta,
   PlanDocument,
   SyncLogEntry,
@@ -87,6 +89,8 @@ export default function App() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [focusZoneTrigger, setFocusZoneTrigger] = useState<{ uuid: string; nonce: number } | null>(null);
+  const [focusBoundsTrigger, setFocusBoundsTrigger] = useState<{ bbox: BoundingBox; nonce: number } | null>(null);
+  const [deltaHighlights, setDeltaHighlights] = useState<DeltaHighlightMap>({});
 
   // Undo stack for batch rules/assignments
   const [undoStack, setUndoStack] = useState<
@@ -212,6 +216,21 @@ export default function App() {
                 return changed ? next : prev;
               });
             }
+
+            // Record visual delta highlights for recently modified / added zones
+            setDeltaHighlights((prev) => {
+              const next: DeltaHighlightMap = { ...prev };
+              removedUuids.forEach((id) => {
+                delete next[id];
+              });
+              for (const uz of delta.updatedZones ?? []) {
+                next[uz.uuid] = 'updated';
+              }
+              for (const az of delta.addedZones ?? []) {
+                next[az.uuid] = 'added';
+              }
+              return next;
+            });
           }
           if (log) setSyncLogs((prev) => [log, ...prev].slice(0, 200));
         } else if (msg.type === 'plan:updated' || msg.type === 'document:switched') {
@@ -368,6 +387,39 @@ export default function App() {
     setActiveTab('plan');
     setFocusZoneTrigger({ uuid, nonce: Date.now() });
   }, []);
+
+  const handleSelectMultipleZones = useCallback((uuids: string[], additive: boolean) => {
+    setSelectedIds((prev) => {
+      if (!additive) return new Set(uuids);
+      const next = new Set(prev);
+      for (const id of uuids) next.add(id);
+      return next;
+    });
+  }, []);
+
+  const handleFocusLotOnPlan = useCallback(
+    (lotId: string) => {
+      const lotZones = plan.zones.filter(
+        (z) => z.metadata.lotId === lotId || (!z.metadata.lotId && lotId === 'lot-unassigned')
+      );
+      if (lotZones.length === 0) return;
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const z of lotZones) {
+        minX = Math.min(minX, z.boundingBox.minX);
+        minY = Math.min(minY, z.boundingBox.minY);
+        maxX = Math.max(maxX, z.boundingBox.maxX);
+        maxY = Math.max(maxY, z.boundingBox.maxY);
+      }
+      if (!Number.isFinite(minX)) return;
+      setSelectedIds(new Set(lotZones.map((z) => z.uuid)));
+      setActiveTab('plan');
+      setFocusBoundsTrigger({ bbox: { minX, minY, maxX, maxY }, nonce: Date.now() });
+    },
+    [plan.zones]
+  );
 
   const handleSaveMetadata = async (
     uuid: string,
@@ -735,6 +787,7 @@ export default function App() {
             selectedIds={selectedIds}
             onSelectZone={handleSelectZone}
             onFocusZoneOnPlan={handleFocusZoneOnPlan}
+            onFocusLotOnPlan={handleFocusLotOnPlan}
           />
 
           <SvgPlanViewer
@@ -745,6 +798,7 @@ export default function App() {
             hoveredId={hoveredId}
             onHoverZone={setHoveredId}
             onSelectZone={handleSelectZone}
+            onSelectMultipleZones={handleSelectMultipleZones}
             prefs={prefs}
             onToggleLegendVisible={() =>
               handleUpdatePrefs({ showLegend: !prefs.showLegend })
@@ -752,6 +806,9 @@ export default function App() {
             backgroundOpacity={backgroundOpacity}
             darkMode={prefs.darkMode}
             focusZoneTrigger={focusZoneTrigger}
+            focusBoundsTrigger={focusBoundsTrigger}
+            deltaHighlights={deltaHighlights}
+            onClearDeltaHighlights={() => setDeltaHighlights({})}
           />
 
           <ZoneInspectorPanel

@@ -9,18 +9,35 @@ import {
   buildCurbsideArrangementPlan,
 } from '../cad/samplePlans.ts';
 import type {
+  ExtractionFilterConfig,
+  LocalTeamProfile,
   PlanDocument,
+  PlanSnapshot,
   SyncLogEntry,
   SyncMode,
   VisualPreferences,
 } from '../types/cad.ts';
+
+export const DEFAULT_EXTRACTION_FILTER: ExtractionFilterConfig = {
+  layerPrefixes: ['DASH_'],
+  strictLayerPrefixFilter: true,
+  includeLockedLayers: true,
+  includeFrozenLayers: false,
+  includeHiddenLayers: false,
+  includeXrefs: false,
+  writeMissingUuidsToDictionary: false,
+};
 
 export interface PersistedWorkspaceState {
   version: number;
   activeDocumentId: string;
   safetyMode: SyncMode;
   preferences: VisualPreferences;
+  extractionFilter?: ExtractionFilterConfig;
   documents: Record<string, PlanDocument>;
+  snapshots?: Record<string, PlanSnapshot[]>;
+  teamProfiles?: LocalTeamProfile[];
+  activeProfileId?: string;
   syncLogs: SyncLogEntry[];
 }
 

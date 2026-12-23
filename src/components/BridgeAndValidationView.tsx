@@ -28,6 +28,7 @@ import {
   exportWorkbookXlsx,
   exportZonesCsv,
 } from '../utils/exportTools';
+import { CollaborationAndHistoryPanel } from './CollaborationAndHistoryPanel';
 
 interface BridgeAndValidationViewProps {
   lang: AppLanguage;
@@ -1178,6 +1179,21 @@ export function BridgeAndValidationView({
                   )}
           </pre>
         </div>
+
+        <CollaborationAndHistoryPanel
+          lang={lang}
+          plan={plan}
+          extractionFilter={filterConfig}
+          onPlanUpdated={(nextPlan) => {
+            void onServerPlanActivated(nextPlan);
+          }}
+          onNotify={(message, tone) => {
+            setFilterStatus({
+              type: tone === 'error' ? 'error' : tone === 'success' ? 'success' : 'local',
+              message,
+            });
+          }}
+        />
       </div>
     </div>
   );
