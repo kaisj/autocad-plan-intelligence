@@ -16,3 +16,6 @@ firebase-applet-config*.json
 *.key
 bun.lock
 bun.lockb
+
+# Archives / exports locales
+*.zip

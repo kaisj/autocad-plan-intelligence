@@ -1,0 +1,153 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    --font-display: 'Space Grotesk', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    --font-mono: 'JetBrains Mono', 'SF Mono', 'Fira Code', ui-monospace, Menlo, Consolas, monospace;
+
+    --canvas-bg: #F4F6F9;
+    --canvas-grid: rgba(100, 116, 139, 0.14);
+    --canvas-grid-major: rgba(71, 85, 105, 0.24);
+    --surface-0: #FFFFFF;
+    --surface-1: #F8FAFC;
+    --surface-glass: rgba(255, 255, 255, 0.9);
+    --border-hairline: #E2E8F0;
+    --border-strong: #CBD5E1;
+    --ink-primary: #0F172A;
+    --ink-secondary: #475569;
+    --ink-muted: #64748B;
+    --accent: #0284C7;
+    --accent-soft: rgba(2, 132, 199, 0.10);
+  }
+
+  .dark {
+    --canvas-bg: #070B12;
+    --canvas-grid: rgba(148, 163, 184, 0.08);
+    --canvas-grid-major: rgba(56, 189, 248, 0.14);
+    --surface-0: #0D131F;
+    --surface-1: #121A2A;
+    --surface-glass: rgba(13, 19, 31, 0.88);
+    --border-hairline: rgba(148, 163, 184, 0.14);
+    --border-strong: rgba(148, 163, 184, 0.24);
+    --ink-primary: #F1F5F9;
+    --ink-secondary: #CBD5E1;
+    --ink-muted: #8B9BB4;
+    --accent: #38BDF8;
+    --accent-soft: rgba(56, 189, 248, 0.14);
+  }
+
+  html, body, #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans);
+    background-color: var(--canvas-bg);
+    color: var(--ink-primary);
+    overflow: hidden;
+  }
+
+  .font-display { font-family: var(--font-display); }
+  .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.tabular-nums { font-variant-numeric: tabular-nums; }
+
+.studio-glass {
+  background: var(--surface-glass);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-color: var(--border-hairline);
+}
+
+.studio-surface {
+  background-color: var(--surface-0);
+  border-color: var(--border-hairline);
+}
+
+.studio-surface-alt {
+  background-color: var(--surface-1);
+  border-color: var(--border-hairline);
+}
+
+.studio-canvas-bg {
+  background-color: var(--canvas-bg);
+  background-image:
+    radial-gradient(circle, var(--canvas-grid) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+.studio-border { border-color: var(--border-hairline); }
+.studio-border-strong { border-color: var(--border-strong); }
+.studio-ink { color: var(--ink-primary); }
+.studio-ink-2 { color: var(--ink-secondary); }
+.studio-ink-muted { color: var(--ink-muted); }
+
+/* Flow animation CSS keyframes for crisp luminous dashes */
+@keyframes kjl-flow-dash {
+  from { stroke-dashoffset: 36; }
+  to { stroke-dashoffset: 0; }
+}
+@keyframes kjl-flow-dash-reverse {
+  from { stroke-dashoffset: 0; }
+  to { stroke-dashoffset: 36; }
+}
+@keyframes kjl-pulse-ring {
+  0%, 100% { opacity: 0.7; stroke-width: 2.5; }
+  50% { opacity: 0.25; stroke-width: 5.5; }
+}
+
+.kjl-animated-flow {
+  animation: kjl-flow-dash linear infinite;
+}
+.kjl-animated-flow-rev {
+  animation: kjl-flow-dash-reverse linear infinite;
+}
+.kjl-congestion-pulse {
+  animation: kjl-pulse-ring 1.6s ease-in-out infinite;
+}
+
+/* Slim engineering scrollbars */
+::-webkit-scrollbar { width: 5px; height: 5px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.28);
+  border-radius: 99px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.5);
+}
+
+/* Input normalization */
+.studio-input {
+  background-color: var(--surface-1);
+  border: 1px solid var(--border-hairline);
+  color: var(--ink-primary);
+  border-radius: 0.5rem;
+  font-size: 12px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.studio-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+@media print {
+  body * { visibility: hidden !important; }
+  .kjl-print-root, .kjl-print-root * { visibility: visible !important; }
+  .kjl-print-root {
+    position: fixed !important;
+    inset: 0 !important;
+    background: #FFFFFF !important;
+    color: #0F172A !important;
+    padding: 0 !important;
+    z-index: 99999 !important;
+    overflow: visible !important;
+  }
+  .kjl-no-print { display: none !important; }
+}

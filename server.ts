@@ -2627,6 +2627,12 @@ async function startServer() {
     });
   });
 
+  // Airport Studio (v2) lives at /studio as a separate multi-page entry.
+  // The legacy planning dashboard stays at /.
+  app.get('/studio', (_req, res) => {
+    res.redirect('/studio.html');
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

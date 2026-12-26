@@ -60,6 +60,17 @@ dotnet build autocad-bridge/src/KjlAutoCadBridge.csproj -c Release -f net48 -p:A
 | `EXPORTSELECTEDJSON` | Prompts to select Lines, Arcs, Polylines, Circles, or Text and exports WCS/unit-normalized IR JSON (`*.selection.ir.json`) |
 | `VALIDATEDASH` | Runs extraction diagnostics and reports area, unit, and boundary warnings |
 
+## HTTP API (compatibilité studio v2)
+
+Le bridge expose `/api/health` (non authentifié) et toutes les routes de données en Bearer. Depuis l'intégration du studio, le préfixe `/api/v1/*` est accepté comme alias de `/api/*` : le studio (`/studio`) peut donc utiliser `/api/health` ou `/api/v1/health` sans modification côté AutoCAD.
+
+| Endpoint | Auth | Usage |
+| --- | --- | --- |
+| `/api/health`, `/api/v1/health` | non | test de connexion (`status`, `activeDocument`, `safetyMode`, `schemaVersion`) |
+| `/api/v1/sync-status`, `/api/v1/plan`, `/api/v1/zones`… | Bearer | alias des routes `/api/*` |
+
+Le jeton est affiché par `STARTDASHBOARD` et écrit dans `%LOCALAPPDATA%\KjlSmartPlanBridge\bridge-session.json` (URL, token, DWG, PID). La comparaison du jeton est à temps constant.
+
 ## Formal Intermediate Representation Schema
 
 The C# plugin outputs conform to `schema/kjl-cad-ir.schema.json` (JSON Schema Draft 2020-12), preserving IEEE-754 double-precision coordinates, WCS/UCS/OCS coordinate frames, explicit `$INSUNITS` conversion factors, AutoCAD Handles, and persistent Extension Dictionary UUIDs.

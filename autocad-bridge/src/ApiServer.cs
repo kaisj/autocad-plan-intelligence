@@ -232,11 +232,16 @@ namespace Kjl.AutoCadBridge
             }
 
             string path = req.Url?.AbsolutePath ?? "/";
+            // Accept both /api/* (v1 bridge) and /api/v1/* (v2 studio) paths.
+            if (path.StartsWith("/api/v1/", StringComparison.OrdinalIgnoreCase))
+            {
+                path = "/api/" + path.Substring("/api/v1/".Length);
+            }
 
             if (req.IsWebSocketRequest && path == "/ws")
             {
                 string? tokenQuery = req.QueryString["token"];
-                if (tokenQuery != _sessionToken)
+                if (!FixedTimeEquals(tokenQuery, _sessionToken))
                 {
                     res.StatusCode = 401;
                     res.Close();
@@ -249,7 +254,7 @@ namespace Kjl.AutoCadBridge
             if (path != "/api/health")
             {
                 string? auth = req.Headers["Authorization"];
-                if (auth != $"Bearer {_sessionToken}")
+                if (!FixedTimeEquals(auth, $"Bearer {_sessionToken}"))
                 {
                     await WriteJsonAsync(res, 401, new { error = "Unauthorized. Provide valid Bearer session token." });
                     return;
@@ -266,7 +271,9 @@ namespace Kjl.AutoCadBridge
                         bridge = "Kjlsmartplanbridge",
                         bridgeActive = _syncManager.BridgeActive,
                         activeDocument = _docManager.ActiveDocument?.Name,
-                        safetyMode = _syncManager.SafetyMode.ToString()
+                        safetyMode = _syncManager.SafetyMode.ToString(),
+                        schemaVersion = "1.0",
+                        dotnetRuntime = Environment.Version.ToString()
                     });
                     return;
                 }
@@ -498,6 +505,20 @@ namespace Kjl.AutoCadBridge
             }
         }
 
+        private static bool FixedTimeEquals(string? a, string? b)
+        {
+            if (a == null || b == null) return false;
+            byte[] left = Encoding.UTF8.GetBytes(a);
+            byte[] right = Encoding.UTF8.GetBytes(b);
+            if (left.Length != right.Length) return false;
+            int diff = 0;
+            for (int i = 0; i < left.Length; i++)
+            {
+                diff |= left[i] ^ right[i];
+            }
+            return diff == 0;
+        }
+
         private static bool IsAllowedLoopbackOrigin(string? origin)
         {
             if (string.IsNullOrWhiteSpace(origin)) return false;
@@ -530,6 +551,7 @@ namespace Kjl.AutoCadBridge
         {
             res.StatusCode = status;
             res.ContentType = "application/json; charset=utf-8";
+            res.Headers["Cache-Control"] = "no-store";
             byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload, JsonOpts));
             await res.OutputStream.WriteAsync(bytes, 0, bytes.Length);
             res.Close();
