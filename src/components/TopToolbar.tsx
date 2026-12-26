@@ -1,4 +1,4 @@
-import { Moon, RefreshCw, SlidersHorizontal, Sun } from 'lucide-react';
+import { Moon, Plane, RefreshCw, SlidersHorizontal, Sun } from 'lucide-react';
 import { t, type AppLanguage } from '../i18n/translations';
 import type { DocumentSummary } from '../services/bridgeClient';
 import type { SyncMode } from '../types/cad';
@@ -135,6 +135,15 @@ export function TopToolbar({
                 : t(lang, 'workspaceBridge')}
           </span>
         </div>
+
+        <a
+          href="/studio"
+          title="Ouvrir l'Airport Terminal & Plan Intelligence Studio"
+          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium border border-sky-200 dark:border-sky-900/60 text-sky-700 dark:text-sky-300 hover:bg-sky-50 dark:hover:bg-sky-950/40 transition-colors whitespace-nowrap shrink-0"
+        >
+          <Plane className="w-3.5 h-3.5" />
+          <span className="hidden xl:inline">Airport Studio</span>
+        </a>
 
         {/* Instant FR / EN Switch */}
         <div

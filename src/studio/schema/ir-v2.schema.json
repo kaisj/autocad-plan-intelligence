@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kjl-airport-intelligence.local/schemas/airport-project-v2.schema.json",
+  "title": "KJL Airport Terminal & Plan Intelligence — Schema IR v2.0",
+  "description": "Versioned 5-layer orthogonal schema separating DWG/DXF geometry, airport functional/circulation/BHS domains, locked operational scenarios, visual styles, and independent construction progress.",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "id",
+    "name",
+    "isDemoData",
+    "drawings",
+    "levels",
+    "geometries",
+    "zones",
+    "nodes",
+    "segments",
+    "routes",
+    "passengerFlows",
+    "vehicleFlows",
+    "equipment",
+    "baggageFlows",
+    "scenarios",
+    "progressRecords"
+  ],
+  "properties": {
+    "schemaVersion": { "const": "2.0.0" },
+    "id": { "type": "string", "minLength": 1 },
+    "code": { "type": "string" },
+    "name": { "type": "string", "minLength": 1 },
+    "isDemoData": { "type": "boolean" },
+    "levels": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "code", "name", "elevationMeters", "order", "originOffset"],
+        "properties": {
+          "id": { "type": "string" },
+          "code": { "type": "string" },
+          "name": { "type": "string" },
+          "elevationMeters": { "type": "number" },
+          "order": { "type": "integer" },
+          "drawingIds": { "type": "array", "items": { "type": "string" } },
+          "originOffset": {
+            "type": "object",
+            "required": ["x", "y"],
+            "properties": { "x": { "type": "number" }, "y": { "type": "number" } }
+          }
+        }
+      }
+    },
+    "geometries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "appUuid", "dwgHandle", "drawingId", "levelId", "entityType", "rawGeometry", "svgPath", "areaMeters2"],
+        "properties": {
+          "entityType": {
+            "enum": [
+              "Polyline", "LightweightPolyline", "Polyline2d", "Polyline3d",
+              "Line", "Arc", "Circle", "Ellipse", "Spline", "Region", "Hatch",
+              "DBText", "MText", "BlockReference", "AttributeReference", "Xref"
+            ]
+          },
+          "areaMeters2": { "type": "number", "minimum": 0 },
+          "syncStatus": { "enum": ["ACTIVE", "MODIFIED", "DELETED_IN_DWG", "CONFLICT", "APP_LOGICAL"] }
+        }
+      }
+    },
+    "zones": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "code", "name", "levelId", "geometryRefs", "categoryId", "identificationSource", "identificationConfidence"],
+        "properties": {
+          "geometryRefs": { "type": "array", "items": { "type": "string" } },
+          "identificationSource": {
+            "enum": [
+              "UUID_META", "XDATA", "EXTENSION_DICTIONARY", "CONTAINED_TEXT",
+              "BLOCK_ATTRIBUTE", "LAYER_NAME", "NAMING_CONVENTION", "MANUAL"
+            ]
+          },
+          "identificationConfidence": { "type": "number", "minimum": 0, "maximum": 1 }
+        }
+      }
+    },
+    "scenarios": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "code", "name", "isReferenceLocked", "overrides"],
+        "properties": {
+          "isReferenceLocked": { "type": "boolean" },
+          "overrides": { "type": "array" }
+        }
+      }
+    }
+  }
+}
