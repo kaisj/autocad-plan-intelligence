@@ -36,6 +36,7 @@ Ouvrir `http://localhost:3000` (bascule automatique sur le port libre suivant si
 | `npm run build` | Build production du frontend dans `dist/` |
 | `npm start` | Serveur en mode production |
 | `npm run lint` | Vérification TypeScript (`tsc --noEmit`) |
+| `npm test` | Tests unitaires (`node:test`) |
 | `npm run bridge:deploy` | Compile et déploie le plugin `.bundle` dans AutoCAD |
 | `npm run bridge:deploy:autostart` | Idem avec démarrage automatique du bridge |
 

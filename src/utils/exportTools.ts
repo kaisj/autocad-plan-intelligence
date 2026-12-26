@@ -14,7 +14,7 @@ function triggerDownload(blob: Blob, filename: string) {
   URL.revokeObjectURL(url);
 }
 
-function escapeCsvCell(value: string | number): string {
+export function escapeCsvCell(value: string | number): string {
   const raw = String(value ?? '');
   // Guard against spreadsheet formula injection
   const safe = /^[=+\-@]/.test(raw) ? `'${raw}` : raw;
