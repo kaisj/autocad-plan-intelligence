@@ -20,6 +20,7 @@ import {
   createRateLimiter,
   hasOwn,
   isAllowedRequestOrigin,
+  isLoopbackRemoteAddress,
   isPlainObject,
   isSafeObjectKey,
   resolveConfinedFilePath,
@@ -720,16 +721,8 @@ async function startServer() {
   }
 
   app.get('/api/health', (_req, res) => {
-    const state = store.getState();
-    const plan = getActivePlan();
-    res.json({
-      status: 'ok',
-      bridge: 'KJL Workspace Sync Server',
-      schemaVersion: '1.0',
-      activeDocument: plan.document.name,
-      safetyMode: state.safetyMode,
-      connectedClients: wss.clients.size,
-    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ status: 'ok' });
   });
 
   app.get('/api/session', (req, res) => {
@@ -2157,7 +2150,11 @@ async function startServer() {
   });
 
   // Deliverable E: Complete ZIP archive (allowlisted safe source files only)
-  app.get('/api/bridge-package', sensitiveApiLimiter, requireBearerAuth, asyncHandler(async (_req, res) => {
+  app.get('/api/bridge-package', sensitiveApiLimiter, requireBearerAuth, asyncHandler(async (req, res) => {
+    if (!isLoopbackRemoteAddress(req.socket.remoteAddress)) {
+      res.status(403).json({ error: 'The bridge package can only be downloaded from the local machine.' });
+      return;
+    }
     if (process.env.ALLOW_PACKAGE_EXPORT === 'false') {
       res.status(403).json({ error: 'Package export is disabled on this server.' });
       return;

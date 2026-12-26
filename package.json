@@ -11,6 +11,7 @@
     "preview": "vite preview",
     "clean": "node -e \"const fs=require('fs');fs.rmSync('dist',{recursive:true,force:true});fs.rmSync('server.js',{force:true})\"",
     "lint": "tsc --noEmit",
+    "test": "node --import tsx --test src/server/security.test.ts src/cad/ruleEngine.test.ts src/cad/geometryEngine.test.ts src/utils/exportTools.test.ts",
     "bridge:deploy": "powershell -NoProfile -ExecutionPolicy Bypass -File autocad-bridge/deploy-bridge.ps1",
     "bridge:deploy:autostart": "powershell -NoProfile -ExecutionPolicy Bypass -File autocad-bridge/deploy-bridge.ps1 -AutoStart"
   },
