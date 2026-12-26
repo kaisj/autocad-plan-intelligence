@@ -14,3 +14,5 @@ firebase-applet-config.json
 firebase-applet-config*.json
 *.pem
 *.key
+bun.lock
+bun.lockb

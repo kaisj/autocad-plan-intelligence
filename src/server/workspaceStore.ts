@@ -17,6 +17,7 @@ import type {
   SyncMode,
   VisualPreferences,
 } from '../types/cad.ts';
+import { toNullProtoRecord } from './security.ts';
 
 export const DEFAULT_EXTRACTION_FILTER: ExtractionFilterConfig = {
   layerPrefixes: ['DASH_'],
@@ -61,7 +62,7 @@ export class WorkspaceDiskStore {
   constructor(rootDir: string) {
     const dataDir = path.resolve(rootDir, '.kjl-data');
     if (!fs.existsSync(dataDir)) {
-      fs.mkdirSync(dataDir, { recursive: true });
+      fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     }
     this.filePath = path.join(dataDir, 'workspace-store.json');
     this.state = this.loadOrInitialize();
@@ -72,13 +73,24 @@ export class WorkspaceDiskStore {
       try {
         const raw = fs.readFileSync(this.filePath, 'utf-8');
         const parsed = JSON.parse(raw) as PersistedWorkspaceState;
-        if (parsed && parsed.documents && Object.keys(parsed.documents).length > 0) {
+        const safeDocs = toNullProtoRecord<PlanDocument>(parsed?.documents);
+        if (parsed && Object.keys(safeDocs).length > 0) {
+          const safeSnaps = parsed.snapshots
+            ? toNullProtoRecord<PlanSnapshot[]>(parsed.snapshots)
+            : undefined;
+          const activeId = safeDocs[parsed.activeDocumentId]
+            ? parsed.activeDocumentId
+            : Object.keys(safeDocs)[0];
           return {
             ...parsed,
+            activeDocumentId: activeId,
+            documents: safeDocs,
+            snapshots: safeSnaps,
             preferences: {
               ...getDefaultPreferences(),
               ...(parsed.preferences ?? {}),
             },
+            syncLogs: Array.isArray(parsed.syncLogs) ? parsed.syncLogs.slice(0, 300) : [],
           };
         }
       } catch {
@@ -88,15 +100,16 @@ export class WorkspaceDiskStore {
 
     const curbside = buildCurbsideArrangementPlan();
     const campus = buildCampusInfrastructurePlan();
+    const initialDocs: Record<string, PlanDocument> = Object.create(null);
+    initialDocs[curbside.document.id] = curbside;
+    initialDocs[campus.document.id] = campus;
     const initial: PersistedWorkspaceState = {
       version: 1,
       activeDocumentId: curbside.document.id,
       safetyMode: 'READ_ONLY',
       preferences: getDefaultPreferences(),
-      documents: {
-        [curbside.document.id]: curbside,
-        [campus.document.id]: campus,
-      },
+      documents: initialDocs,
+      snapshots: Object.create(null),
       syncLogs: [
         {
           id: 'init-1',
@@ -122,7 +135,12 @@ export class WorkspaceDiskStore {
 
   private persist(data: PersistedWorkspaceState): void {
     const tmp = `${this.filePath}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: 'utf-8', mode: 0o600 });
     fs.renameSync(tmp, this.filePath);
+    try {
+      fs.chmodSync(this.filePath, 0o600);
+    } catch {
+      // Best-effort on Windows filesystems
+    }
   }
 }

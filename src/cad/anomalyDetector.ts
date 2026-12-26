@@ -44,10 +44,12 @@ export function detectPlanAnomalies(
   const codeCounts = new Map<string, number>();
   const geomFpCounts = new Map<string, number>();
 
+  const safeNum = (n: unknown): number => (typeof n === 'number' && Number.isFinite(n) ? n : 0);
+
   for (const z of zones) {
-    const codeKey = z.code.trim().toUpperCase();
+    const codeKey = String(z.code ?? '').trim().toUpperCase();
     if (codeKey) codeCounts.set(codeKey, (codeCounts.get(codeKey) ?? 0) + 1);
-    const geomKey = `${z.area.toFixed(2)}:${z.centroid.x.toFixed(2)}:${z.centroid.y.toFixed(2)}`;
+    const geomKey = `${safeNum(z.area).toFixed(2)}:${safeNum(z.centroid?.x).toFixed(2)}:${safeNum(z.centroid?.y).toFixed(2)}`;
     geomFpCounts.set(geomKey, (geomFpCounts.get(geomKey) ?? 0) + 1);
   }
 
@@ -55,7 +57,7 @@ export function detectPlanAnomalies(
     const anomalies: ZoneAnomaly[] = [];
 
     // 1. Open / nearly closed contours
-    if (z.rawGeometry.kind === 'Contours' && z.rawGeometry.contours.length > 0) {
+    if (z.rawGeometry?.kind === 'Contours' && Array.isArray(z.rawGeometry.contours) && z.rawGeometry.contours.length > 0) {
       const main = z.rawGeometry.contours[0];
       if (!main.closed && main.vertices.length >= 2) {
         const first = main.vertices[0];
@@ -112,7 +114,7 @@ export function detectPlanAnomalies(
     }
 
     // 2. Duplicate geometry
-    const geomKey = `${z.area.toFixed(2)}:${z.centroid.x.toFixed(2)}:${z.centroid.y.toFixed(2)}`;
+    const geomKey = `${safeNum(z.area).toFixed(2)}:${safeNum(z.centroid?.x).toFixed(2)}:${safeNum(z.centroid?.y).toFixed(2)}`;
     if ((geomFpCounts.get(geomKey) ?? 0) > 1) {
       anomalies.push({
         id: `${z.uuid}-dup-geom`,
@@ -189,13 +191,14 @@ export function detectPlanAnomalies(
     }
 
     // 7. Non-zero elevation notice
-    if (Math.abs(z.elevation) > 0.001) {
+    const elev = safeNum(z.elevation);
+    if (Math.abs(elev) > 0.001) {
       anomalies.push({
         id: `${z.uuid}-elev`,
         code: 'NON_PLANAR_ELEVATION',
         severity: 'info',
-        messageFr: `Élévation Z = ${z.elevation.toFixed(2)} m (projection WCS XY active).`,
-        messageEn: `Elevation Z = ${z.elevation.toFixed(2)} m (projected to WCS XY plane).`,
+        messageFr: `Élévation Z = ${elev.toFixed(2)} m (projection WCS XY active).`,
+        messageEn: `Elevation Z = ${elev.toFixed(2)} m (projected to WCS XY plane).`,
         autoFixable: false,
         resolved: false,
       });

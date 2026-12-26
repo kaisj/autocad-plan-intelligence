@@ -14,8 +14,49 @@ export interface RulePreviewMatch {
   alreadyClassified: boolean;
 }
 
+const MAX_REGEX_LENGTH = 120;
+const MAX_REGEX_INPUT_LENGTH = 256;
+
+export function validateSafeRegex(pattern: string): { ok: boolean; reason?: string } {
+  if (typeof pattern !== 'string') {
+    return { ok: false, reason: 'Regex pattern must be a string.' };
+  }
+  const p = pattern.trim();
+  if (!p) {
+    return { ok: false, reason: 'Regex pattern cannot be empty.' };
+  }
+  if (p.length > MAX_REGEX_LENGTH) {
+    return { ok: false, reason: `Regex pattern exceeds ${MAX_REGEX_LENGTH} characters.` };
+  }
+  // Reject backreferences which can trigger exponential backtracking
+  if (/\\[1-9]/.test(p)) {
+    return { ok: false, reason: 'Backreferences are not allowed in classification regexes.' };
+  }
+  // Reject nested quantifiers such as (a+)+, (a*)*, (a+){2,}, (a|aa)+
+  if (/\([^()]*[+*][^()]*\)[+*{]/.test(p)) {
+    return { ok: false, reason: 'Nested quantifiers are not allowed (backtracking risk).' };
+  }
+  if (/\([^()]*\|[^()]*\)[+*{]/.test(p)) {
+    return { ok: false, reason: 'Quantified alternation groups are not allowed (backtracking risk).' };
+  }
+  if (/\.\*.*\.\*/.test(p) && /[+*]/.test(p.slice(p.indexOf('.*') + 2))) {
+    return { ok: false, reason: 'Multiple greedy wildcards are not allowed.' };
+  }
+  // Reject consecutive quantifiers such as ++, *+, {2,}{2,}
+  if (/[+*?]\s*[+*{]/.test(p.replace(/\+\?|\*\?|\?\?|\}\?/g, ''))) {
+    return { ok: false, reason: 'Adjacent quantifiers are not allowed.' };
+  }
+  try {
+    // eslint-disable-next-line no-new
+    new RegExp(p, 'i');
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, reason: (err as Error).message || 'Invalid regex syntax.' };
+  }
+}
+
 export function doesZoneMatchRule(zone: ZoneEntity, rule: ClassificationRule): boolean {
-  if (!rule.enabled || !rule.pattern.trim()) return false;
+  if (!rule.enabled || typeof rule.pattern !== 'string' || !rule.pattern.trim()) return false;
   const p = rule.pattern.trim();
   const pLower = p.toLowerCase();
 
@@ -25,9 +66,12 @@ export function doesZoneMatchRule(zone: ZoneEntity, rule: ClassificationRule): b
     case 'layerExact':
       return zone.layer.toLowerCase() === pLower;
     case 'codeRegex': {
+      if (!validateSafeRegex(p).ok) return false;
       try {
         const re = new RegExp(p, 'i');
-        return re.test(zone.code) || re.test(zone.name);
+        const codeSample = String(zone.code ?? '').slice(0, MAX_REGEX_INPUT_LENGTH);
+        const nameSample = String(zone.name ?? '').slice(0, MAX_REGEX_INPUT_LENGTH);
+        return re.test(codeSample) || re.test(nameSample);
       } catch {
         return false;
       }

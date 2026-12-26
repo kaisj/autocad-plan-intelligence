@@ -620,7 +620,7 @@ export function BridgeAndValidationView({
                         return;
                       }
                       const session = status.activeSession;
-                      if (!session?.token || !session?.url) {
+                      if (!session?.hasToken || !session?.url) {
                         setConnectionNotice({
                           type: 'info',
                           message:
@@ -631,7 +631,6 @@ export function BridgeAndValidationView({
                         return;
                       }
                       setUrlInput(session.url);
-                      setTokenInput(session.token);
                       if (session.reachable === false) {
                         setConnectionNotice({
                           type: 'error',
@@ -643,14 +642,14 @@ export function BridgeAndValidationView({
                         });
                         return;
                       }
-                      const res = await onConnectLocalBridge(session.url, session.token);
+                      const res = await onUseWorkspaceBridge();
                       if (res.ok) {
                         setConnectionNotice({
                           type: 'success',
                           message:
                             lang === 'fr'
-                              ? `Session AutoCAD détectée et connectée${res.activeDocument ? ` (${res.activeDocument})` : ''}.`
-                              : `AutoCAD session detected and connected${res.activeDocument ? ` (${res.activeDocument})` : ''}.`,
+                              ? `Session AutoCAD détectée (${session.url}${session.dwg ? ` · ${session.dwg}` : ''}). Le serveur local relaie désormais les appels de façon sécurisée (token conservé côté serveur).`
+                              : `AutoCAD session detected (${session.url}${session.dwg ? ` · ${session.dwg}` : ''}). The local server now proxies requests securely (token kept server-side).`,
                         });
                       } else {
                         setConnectionNotice({
@@ -658,8 +657,8 @@ export function BridgeAndValidationView({
                           message:
                             res.error ||
                             (lang === 'fr'
-                              ? 'Session trouvée mais la connexion directe a échoué.'
-                              : 'Session found but direct connection failed.'),
+                              ? 'Session trouvée mais le relais serveur Workspace a échoué.'
+                              : 'Session found but workspace server proxy connection failed.'),
                         });
                       }
                     } finally {

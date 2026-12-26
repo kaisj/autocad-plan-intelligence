@@ -127,6 +127,31 @@ export class BridgeApiClient {
   }> {
     if (!this.sessionBootstrapPromise) {
       this.sessionBootstrapPromise = (async () => {
+        const desktop = (window as unknown as {
+          kjlDesktop?: { getSessionToken?: () => Promise<string> };
+        }).kjlDesktop;
+
+        if (desktop?.getSessionToken) {
+          const token = await desktop.getSessionToken();
+          this.workspaceToken = token;
+          const headers = { Authorization: `Bearer ${token}` };
+          const [syncRes, prefsRes] = await Promise.all([
+            fetch('/api/sync-status', { headers, signal: AbortSignal.timeout(5000) }),
+            fetch('/api/preferences', { headers, signal: AbortSignal.timeout(5000) }),
+          ]);
+          if (!syncRes.ok) {
+            throw new Error(`Failed to initialize desktop bridge session (HTTP ${syncRes.status}).`);
+          }
+          const syncData = (await syncRes.json()) as SyncStatusResponse;
+          const preferences = prefsRes.ok ? ((await prefsRes.json()) as VisualPreferences) : undefined;
+          return {
+            token,
+            safetyMode: syncData.safetyMode,
+            activeDocumentId: syncData.activeDocumentId,
+            preferences,
+          };
+        }
+
         const res = await fetch('/api/session', {
           signal: AbortSignal.timeout(5000),
         });
@@ -156,6 +181,23 @@ export class BridgeApiClient {
       token: data.token,
     };
     return data;
+  }
+
+  async getWsTicket(): Promise<string> {
+    await this.ensureWorkspaceToken();
+    const res = await fetch('/api/ws-ticket', {
+      method: 'POST',
+      headers: this.workspaceHeaders(),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to obtain WebSocket ticket (HTTP ${res.status}).`);
+    }
+    const data = (await res.json()) as { ticket?: string };
+    if (!data.ticket) {
+      throw new Error('Server returned an empty WebSocket ticket.');
+    }
+    return data.ticket;
   }
 
   async probeLocalBridgeHealth(
@@ -798,7 +840,7 @@ export interface BridgeDeployStatus {
   autoStartEnabled: boolean;
   activeSession: {
     url: string;
-    token: string;
+    hasToken: boolean;
     dwg?: string;
     pid?: number;
     updatedAt?: string;

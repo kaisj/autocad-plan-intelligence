@@ -397,7 +397,8 @@ export default function App() {
       setSyncLogs(logs);
 
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      connectWebSocket(`${proto}//${window.location.host}/ws?token=${encodeURIComponent(session.token)}`);
+      const ticket = await bridgeApi.getWsTicket();
+      connectWebSocket(`${proto}//${window.location.host}/ws?ticket=${encodeURIComponent(ticket)}`);
       return { ok: true };
     } catch (err) {
       const msg = (err as Error).message || 'Workspace bridge unavailable.';

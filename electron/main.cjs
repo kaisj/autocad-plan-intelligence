@@ -1,4 +1,5 @@
-const { app, BrowserWindow, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, shell } = require('electron');
+const crypto = require('crypto');
 const http = require('http');
 const net = require('net');
 const path = require('path');
@@ -7,6 +8,18 @@ const { spawn } = require('child_process');
 let mainWindow = null;
 let serverProc = null;
 let activePort = 3000;
+const desktopSessionToken = crypto.randomBytes(24).toString('hex');
+
+function isLocalAppOrigin(rawUrl, port) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (host === '127.0.0.1' || host === 'localhost') && String(parsed.port || '80') === String(port);
+  } catch {
+    return false;
+  }
+}
 
 function findFreePort(startPort) {
   return new Promise((resolve) => {
@@ -62,7 +75,13 @@ function startBackendServer(port) {
 
   serverProc = spawn(cmd, args, {
     cwd: rootDir,
-    env: { ...process.env, PORT: String(port) },
+    env: {
+      ...process.env,
+      PORT: String(port),
+      HOST: '127.0.0.1',
+      KJL_LOCAL_ONLY: '1',
+      KJL_SESSION_TOKEN: desktopSessionToken,
+    },
     stdio: 'pipe',
     shell: isWin,
   });
@@ -101,10 +120,23 @@ function createWindow(port) {
     },
   });
 
-  mainWindow.loadURL(`http://localhost:${port}`);
+  mainWindow.loadURL(`http://127.0.0.1:${port}`);
+
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (!isLocalAppOrigin(url, port)) {
+      event.preventDefault();
+    }
+  });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        shell.openExternal(parsed.href);
+      }
+    } catch {
+      // Ignore malformed or disallowed URLs
+    }
     return { action: 'deny' };
   });
 
@@ -112,6 +144,14 @@ function createWindow(port) {
     mainWindow = null;
   });
 }
+
+ipcMain.handle('kjl:get-session-token', (event) => {
+  const senderUrl = event.senderFrame?.url || '';
+  if (!isLocalAppOrigin(senderUrl, activePort)) {
+    throw new Error('Unauthorized IPC origin.');
+  }
+  return desktopSessionToken;
+});
 
 app.whenReady().then(async () => {
   activePort = await findFreePort(3000);

@@ -14,6 +14,22 @@ import {
   computeFingerprint,
   wcsBBoxToSvgViewBox,
 } from './src/cad/geometryEngine.ts';
+import { validateSafeRegex } from './src/cad/ruleEngine.ts';
+import {
+  asyncHandler,
+  createRateLimiter,
+  hasOwn,
+  isAllowedRequestOrigin,
+  isPlainObject,
+  isSafeObjectKey,
+  resolveConfinedFilePath,
+  safeEqualString,
+  sanitizeDocId,
+  sanitizeFiniteNumber,
+  sanitizeString,
+  stripDangerousKeysDeep,
+  WsTicketStore,
+} from './src/server/security.ts';
 import { WorkspaceDiskStore } from './src/server/workspaceStore.ts';
 import type {
   ClassificationRule,
@@ -43,8 +59,44 @@ const VALID_VALIDATION_STATES = new Set<ValidationStatus>([
   'ANOMALY',
 ]);
 
-const SESSION_TOKEN = crypto.randomBytes(24).toString('hex');
+const ENV_SESSION_TOKEN =
+  typeof process.env.KJL_SESSION_TOKEN === 'string' && process.env.KJL_SESSION_TOKEN.trim().length >= 16
+    ? process.env.KJL_SESSION_TOKEN.trim()
+    : '';
+const HAS_OUT_OF_BAND_TOKEN = Boolean(ENV_SESSION_TOKEN);
+const SESSION_TOKEN = ENV_SESSION_TOKEN || crypto.randomBytes(24).toString('hex');
 const store = new WorkspaceDiskStore(__dirname);
+const DWG_IMPORT_DIR = path.resolve(__dirname, '.kjl-data', 'imports');
+const ALLOWED_DWG_IMPORT_DIRS = [
+  DWG_IMPORT_DIR,
+  ...(process.env.KJL_DWG_IMPORT_DIR ? [path.resolve(process.env.KJL_DWG_IMPORT_DIR)] : []),
+];
+const MAX_DWG_BYTES = 20 * 1024 * 1024;
+const PACKAGE_ALLOWED_EXTENSIONS = new Set([
+  '.cs',
+  '.csproj',
+  '.sln',
+  '.ps1',
+  '.md',
+  '.cjs',
+  '.js',
+  '.json',
+  '.xml',
+  '.txt',
+]);
+const PACKAGE_EXCLUDED_DIRS = new Set([
+  'bin',
+  'obj',
+  'node_modules',
+  'dist',
+  'release',
+  '.git',
+  '.kjl-data',
+]);
+const PACKAGE_EXCLUDED_FILES = new Set([
+  'bridge-session.json',
+  'workspace-store.json',
+]);
 
 function appendLog(entry: Omit<SyncLogEntry, 'id' | 'timestamp'>) {
   const full: SyncLogEntry = {
@@ -61,9 +113,13 @@ function appendLog(entry: Omit<SyncLogEntry, 'id' | 'timestamp'>) {
 
 function getActivePlan(): PlanDocument {
   const state = store.getState();
-  const plan = state.documents[state.activeDocumentId];
+  const activeId = state.activeDocumentId;
+  const plan = isSafeObjectKey(activeId) && hasOwn(state.documents, activeId)
+    ? state.documents[activeId]
+    : undefined;
   if (!plan) {
-    const first = Object.values(state.documents)[0];
+    const keys = Object.keys(state.documents).filter((k) => isSafeObjectKey(k));
+    const first = keys.length > 0 ? state.documents[keys[0]] : undefined;
     if (!first) throw new Error('No active drawing loaded.');
     state.activeDocumentId = first.document.id;
     return first;
@@ -263,13 +319,28 @@ function pushZoneHistory(
 }
 
 function normalizeImportedPlan(
-  raw: Partial<PlanDocument>,
+  rawInput: Partial<PlanDocument>,
   fallbackSourceType?: PlanDocument['document']['sourceType']
 ): PlanDocument {
-  const docId = raw.document?.id?.trim() || `doc-${crypto.randomUUID()}`;
-  const docName = raw.document?.name?.trim() || raw.projectName?.trim() || 'imported-plan.dwg';
-  const units = raw.document?.units || 'Meters';
-  const existingLots: LotEntity[] = Array.isArray(raw.lots) ? raw.lots.map((l) => ({ ...l })) : [];
+  const raw = stripDangerousKeysDeep(rawInput) as Partial<PlanDocument>;
+  const docId = sanitizeDocId(raw.document?.id);
+  const docName = sanitizeString(raw.document?.name, '', 180).trim()
+    || sanitizeString(raw.projectName, '', 180).trim()
+    || 'imported-plan.dwg';
+  const units = sanitizeString(raw.document?.units, 'Meters', 32) as PlanDocument['document']['units'];
+  const existingLots: LotEntity[] = Array.isArray(raw.lots)
+    ? raw.lots
+        .filter((l) => isPlainObject(l))
+        .slice(0, 200)
+        .map((l, idx) => ({
+          id: sanitizeString(l.id, `lot-${idx + 1}`, 80).trim() || `lot-${idx + 1}`,
+          code: sanitizeString(l.code, `LOT-${idx + 1}`, 40).trim() || `LOT-${idx + 1}`,
+          name: sanitizeString(l.name, `Lot ${idx + 1}`, 120).trim() || `Lot ${idx + 1}`,
+          colorHex: sanitizeString(l.colorHex, '#0284C7', 24) || '#0284C7',
+          order: sanitizeFiniteNumber(l.order, idx + 1),
+          visible: typeof l.visible === 'boolean' ? l.visible : true,
+        }))
+    : [];
 
   if (!existingLots.some((l) => l.id === 'lot-unassigned')) {
     existingLots.push({
@@ -286,118 +357,226 @@ function normalizeImportedPlan(
   const lotByName = new Map(existingLots.map((l) => [l.name.toLowerCase(), l]));
   const lotById = new Map(existingLots.map((l) => [l.id, l]));
 
-  const normalizedZones = (Array.isArray(raw.zones) ? raw.zones : []).map((z, idx) => {
-    const code = z.code?.trim() || z.metadata?.code?.trim() || `Z-${idx + 1}`;
-    const name = z.name?.trim() || z.metadata?.name?.trim() || code;
-    const rawLotLabel = z.metadata?.lot?.trim() || '';
-    let lotId = z.metadata?.lotId?.trim() || '';
-    let lotDisplay = rawLotLabel;
+  const normalizedZones = (Array.isArray(raw.zones) ? raw.zones : [])
+    .filter((z) => isPlainObject(z))
+    .slice(0, 20000)
+    .map((z, idx) => {
+      const zMeta: Record<string, unknown> = isPlainObject(z.metadata) ? z.metadata : {};
+      const code =
+        sanitizeString(z.code, '', 120).trim() ||
+        sanitizeString(zMeta.code, '', 120).trim() ||
+        `Z-${idx + 1}`;
+      const name =
+        sanitizeString(z.name, '', 200).trim() ||
+        sanitizeString(zMeta.name, '', 200).trim() ||
+        code;
+      const rawLotLabel = sanitizeString(zMeta.lot, '', 120).trim();
+      let lotId = sanitizeString(zMeta.lotId, '', 80).trim();
+      let lotDisplay = rawLotLabel;
 
-    if (lotId && lotById.has(lotId)) {
-      const matched = lotById.get(lotId)!;
-      lotDisplay = matched.id === 'lot-unassigned' ? matched.name : `${matched.code} · ${matched.name}`;
-    } else if (
-      !rawLotLabel ||
-      rawLotLabel.toLowerCase() === 'unassigned' ||
-      rawLotLabel.toLowerCase().includes('non class')
-    ) {
-      lotId = 'lot-unassigned';
-      lotDisplay = 'Non classées / Unassigned';
-    } else {
-      const existing = lotByName.get(rawLotLabel.toLowerCase());
-      if (existing) {
-        lotId = existing.id;
-        lotDisplay = `${existing.code} · ${existing.name}`;
+      if (lotId && lotById.has(lotId)) {
+        const matched = lotById.get(lotId)!;
+        lotDisplay = matched.id === 'lot-unassigned' ? matched.name : `${matched.code} · ${matched.name}`;
+      } else if (
+        !rawLotLabel ||
+        rawLotLabel.toLowerCase() === 'unassigned' ||
+        rawLotLabel.toLowerCase().includes('non class')
+      ) {
+        lotId = 'lot-unassigned';
+        lotDisplay = 'Non classées / Unassigned';
       } else {
-        const createdLot: LotEntity = {
-          id: `lot-${crypto.randomBytes(3).toString('hex')}`,
-          code: `LOT-${existingLots.length}`,
-          name: rawLotLabel,
-          colorHex: lotPalette[existingLots.length % lotPalette.length],
-          order: existingLots.length,
-          visible: true,
-        };
-        existingLots.push(createdLot);
-        lotByName.set(rawLotLabel.toLowerCase(), createdLot);
-        lotById.set(createdLot.id, createdLot);
-        lotId = createdLot.id;
-        lotDisplay = `${createdLot.code} · ${createdLot.name}`;
+        const existing = lotByName.get(rawLotLabel.toLowerCase());
+        if (existing) {
+          lotId = existing.id;
+          lotDisplay = `${existing.code} · ${existing.name}`;
+        } else {
+          const createdLot: LotEntity = {
+            id: `lot-${crypto.randomBytes(3).toString('hex')}`,
+            code: `LOT-${existingLots.length}`,
+            name: rawLotLabel,
+            colorHex: lotPalette[existingLots.length % lotPalette.length],
+            order: existingLots.length,
+            visible: true,
+          };
+          existingLots.push(createdLot);
+          lotByName.set(rawLotLabel.toLowerCase(), createdLot);
+          lotById.set(createdLot.id, createdLot);
+          lotId = createdLot.id;
+          lotDisplay = `${createdLot.code} · ${createdLot.name}`;
+        }
       }
-    }
 
-    const meta: ZoneMetadata = {
-      uuid: z.metadata?.uuid || z.uuid,
-      code,
-      name,
-      category: z.metadata?.category || z.layer || 'CAD',
-      lot: lotDisplay,
-      lotId,
-      status: z.metadata?.status || 'NOT_STARTED',
-      progress: Number.isFinite(Number(z.metadata?.progress)) ? Number(z.metadata?.progress) : 0,
-      contractor: z.metadata?.contractor || '',
-      responsible: z.metadata?.responsible || '',
-      startDate: z.metadata?.startDate || '',
-      endDate: z.metadata?.endDate || '',
-      actualEndDate: z.metadata?.actualEndDate,
-      observations: z.metadata?.observations || '',
-      customColor: z.metadata?.customColor,
-      phase: z.metadata?.phase,
-    };
+      const zoneUuid = sanitizeString(z.uuid, '', 120).trim() || `zone-${crypto.randomUUID()}`;
+      const zoneHandle = sanitizeString(z.handle, '', 64).trim() || `H-${idx + 1}`;
+      const zoneLayer = sanitizeString(z.layer, '0', 120).trim() || '0';
+      const safeProgress = Math.min(100, Math.max(0, sanitizeFiniteNumber(zMeta.progress, 0)));
 
-    const confidence =
-      typeof z.confidence === 'number'
-        ? z.confidence
-        : z.identificationSource === 'EXTENSION_DICTIONARY_UUID' || z.identificationSource === 'CONTAINED_TEXT'
-          ? 0.92
-          : 0.72;
+      const meta: ZoneMetadata = {
+        uuid: sanitizeString(zMeta.uuid, zoneUuid, 120) || zoneUuid,
+        code,
+        name,
+        category: sanitizeString(zMeta.category, zoneLayer || 'CAD', 120) || 'CAD',
+        lot: lotDisplay,
+        lotId,
+        status: sanitizeString(zMeta.status, 'NOT_STARTED', 80).trim() || 'NOT_STARTED',
+        progress: safeProgress,
+        contractor: sanitizeString(zMeta.contractor, '', 160),
+        responsible: sanitizeString(zMeta.responsible, '', 160),
+        startDate: sanitizeString(zMeta.startDate, '', 40),
+        endDate: sanitizeString(zMeta.endDate, '', 40),
+        actualEndDate: typeof zMeta.actualEndDate === 'string' ? zMeta.actualEndDate.slice(0, 40) : undefined,
+        observations: sanitizeString(zMeta.observations, '', 2000),
+        customColor: typeof zMeta.customColor === 'string' ? zMeta.customColor.slice(0, 32) : undefined,
+        phase: typeof zMeta.phase === 'string' ? zMeta.phase.slice(0, 80) : undefined,
+      };
 
-    return {
-      ...z,
-      code,
-      name,
-      confidence,
-      anomalies: Array.isArray(z.anomalies) ? z.anomalies : [],
-      history: Array.isArray(z.history) ? z.history : [],
-      geometry: z.geometry ?? { type: 'Path' as const, d: '', fillRule: 'nonzero' as const },
-      metadata: meta,
-      revision: typeof z.revision === 'number' && z.revision > 0 ? z.revision : 1,
-      fingerprint: z.fingerprint || computeFingerprint({ rawGeometry: z.rawGeometry, metadata: meta }),
-      updatedAt: z.updatedAt || new Date().toISOString(),
-      updatedBy: z.updatedBy || 'Import',
-    };
-  });
+      const confidenceRaw =
+        typeof z.confidence === 'number' && Number.isFinite(z.confidence)
+          ? Math.min(1, Math.max(0, z.confidence))
+          : z.identificationSource === 'EXTENSION_DICTIONARY_UUID' || z.identificationSource === 'CONTAINED_TEXT'
+            ? 0.92
+            : 0.72;
 
-  const bbox = raw.boundingBox && Number.isFinite(raw.boundingBox.minX)
-    ? raw.boundingBox
-    : { minX: 0, minY: 0, maxX: 100, maxY: 100 };
+      const rawGeom = isPlainObject(z.rawGeometry)
+        ? (z.rawGeometry as PlanDocument['zones'][number]['rawGeometry'])
+        : { kind: 'Contours' as const, contours: [] };
+      const safeBbox = isPlainObject(z.boundingBox)
+        ? {
+            minX: sanitizeFiniteNumber(z.boundingBox.minX, 0),
+            minY: sanitizeFiniteNumber(z.boundingBox.minY, 0),
+            maxX: sanitizeFiniteNumber(z.boundingBox.maxX, 0),
+            maxY: sanitizeFiniteNumber(z.boundingBox.maxY, 0),
+          }
+        : { minX: 0, minY: 0, maxX: 0, maxY: 0 };
+      const safeCentroid = isPlainObject(z.centroid)
+        ? {
+            x: sanitizeFiniteNumber(z.centroid.x, 0),
+            y: sanitizeFiniteNumber(z.centroid.y, 0),
+          }
+        : { x: 0, y: 0 };
+      const safeGeometry = isPlainObject(z.geometry)
+        ? {
+            type: 'Path' as const,
+            d: sanitizeString(z.geometry.d, '', 500_000),
+            fillRule: (z.geometry.fillRule === 'evenodd' ? 'evenodd' : 'nonzero') as 'evenodd' | 'nonzero',
+          }
+        : { type: 'Path' as const, d: '', fillRule: 'nonzero' as const };
+      const safeArea = Math.max(0, sanitizeFiniteNumber(z.area, 0));
+      const safePerimeter = Math.max(0, sanitizeFiniteNumber(z.perimeter, 0));
+      const safeNativeArea = Math.max(0, sanitizeFiniteNumber(z.nativeArea, safeArea));
+      const safeNativePerimeter = Math.max(0, sanitizeFiniteNumber(z.nativePerimeter, safePerimeter));
+      const rawUnit = sanitizeString(z.measurementUnit, 'm', 12);
+      const safeMeasurementUnit = (['m', 'mm', 'cm', 'ft', 'in', 'units'].includes(rawUnit)
+        ? rawUnit
+        : 'm') as PlanDocument['zones'][number]['measurementUnit'];
+      const safeHoleCount = Math.max(0, Math.trunc(sanitizeFiniteNumber(z.holeCount, 0)));
+      const safeUpdatedBy = (z.updatedBy === 'AutoCAD' || z.updatedBy === 'Dashboard' || z.updatedBy === 'Import'
+        ? z.updatedBy
+        : 'Import') as PlanDocument['zones'][number]['updatedBy'];
+      const safeValidation =
+        typeof z.validationStatus === 'string' && VALID_VALIDATION_STATES.has(z.validationStatus as ValidationStatus)
+          ? (z.validationStatus as ValidationStatus)
+          : undefined;
+
+      return {
+        uuid: zoneUuid,
+        handle: zoneHandle,
+        entityType: sanitizeString(z.entityType, 'Polyline', 40) as PlanDocument['zones'][number]['entityType'],
+        layer: zoneLayer,
+        code,
+        name,
+        isClosed: typeof z.isClosed === 'boolean' ? z.isClosed : true,
+        area: safeArea,
+        perimeter: safePerimeter,
+        nativeArea: safeNativeArea,
+        nativePerimeter: safeNativePerimeter,
+        measurementUnit: safeMeasurementUnit,
+        elevation: sanitizeFiniteNumber(z.elevation, 0),
+        aciColor: Math.trunc(sanitizeFiniteNumber(z.aciColor, 7)),
+        trueColorHex: sanitizeString(z.trueColorHex, '#94A3B8', 24) || '#94A3B8',
+        hasBulgeSegments: Boolean(z.hasBulgeSegments),
+        holeCount: safeHoleCount,
+        boundingBox: safeBbox,
+        centroid: safeCentroid,
+        geometry: safeGeometry,
+        rawGeometry: rawGeom,
+        textCandidates: Array.isArray(z.textCandidates)
+          ? z.textCandidates.filter((t): t is string => typeof t === 'string').map((t) => t.slice(0, 120)).slice(0, 20)
+          : undefined,
+        identificationSource: sanitizeString(
+          z.identificationSource,
+          'GENERATED_TEMP',
+          64
+        ) as PlanDocument['zones'][number]['identificationSource'],
+        confidence: confidenceRaw,
+        validationStatus: safeValidation,
+        anomalies: Array.isArray(z.anomalies) ? z.anomalies.slice(0, 50) : [],
+        history: Array.isArray(z.history) ? z.history.slice(0, 60) : [],
+        metadata: meta,
+        revision: Math.max(1, Math.trunc(sanitizeFiniteNumber(z.revision, 1))),
+        fingerprint:
+          sanitizeString(z.fingerprint, '', 128) || computeFingerprint({ rawGeometry: rawGeom, metadata: meta }),
+        updatedAt: sanitizeString(z.updatedAt, new Date().toISOString(), 64),
+        updatedBy: safeUpdatedBy,
+        syncState: typeof z.syncState === 'string' ? (z.syncState as PlanDocument['zones'][number]['syncState']) : undefined,
+      } satisfies PlanDocument['zones'][number];
+    });
+
+  const bbox =
+    raw.boundingBox &&
+    Number.isFinite(raw.boundingBox.minX) &&
+    Number.isFinite(raw.boundingBox.minY) &&
+    Number.isFinite(raw.boundingBox.maxX) &&
+    Number.isFinite(raw.boundingBox.maxY)
+      ? {
+          minX: raw.boundingBox.minX,
+          minY: raw.boundingBox.minY,
+          maxX: raw.boundingBox.maxX,
+          maxY: raw.boundingBox.maxY,
+        }
+      : { minX: 0, minY: 0, maxX: 100, maxY: 100 };
 
   const viewBox =
-    raw.viewBox && raw.viewBox.width > 0 && raw.viewBox.height > 0
-      ? raw.viewBox
+    raw.viewBox &&
+    Number.isFinite(raw.viewBox.width) &&
+    Number.isFinite(raw.viewBox.height) &&
+    raw.viewBox.width > 0 &&
+    raw.viewBox.height > 0
+      ? {
+          minX: sanitizeFiniteNumber(raw.viewBox.minX, 0),
+          minY: sanitizeFiniteNumber(raw.viewBox.minY, 0),
+          width: raw.viewBox.width,
+          height: raw.viewBox.height,
+        }
       : wcsBBoxToSvgViewBox(bbox, 0.08);
 
+  const safeUnitFactor = sanitizeFiniteNumber(raw.document?.unitToMetersFactor, 1);
   const plan: PlanDocument = {
     schemaVersion: '1.0',
-    projectId: raw.projectId || `CAD-${computeFingerprint(docName)}`,
-    projectName: raw.projectName || docName.replace(/\.(dwg|dxf|json)$/i, ''),
+    projectId: sanitizeString(raw.projectId, `CAD-${computeFingerprint(docName)}`, 120),
+    projectName: sanitizeString(raw.projectName, docName.replace(/\.(dwg|dxf|json)$/i, ''), 180),
     document: {
       id: docId,
       name: docName,
       units,
-      unitToMetersFactor: raw.document?.unitToMetersFactor ?? 1,
+      unitToMetersFactor: safeUnitFactor > 0 ? safeUnitFactor : 1,
       coordinateSystem: 'WCS',
-      revision: raw.document?.revision ?? 1,
-      extractedAt: raw.document?.extractedAt || new Date().toISOString(),
+      revision: Math.max(1, Math.trunc(sanitizeFiniteNumber(raw.document?.revision, 1))),
+      extractedAt: sanitizeString(raw.document?.extractedAt, new Date().toISOString(), 64),
       sourceType: fallbackSourceType || raw.document?.sourceType || 'IMPORTED_DWG',
     },
     boundingBox: bbox,
     viewBox,
-    layers: Array.isArray(raw.layers) ? raw.layers : [],
+    layers: Array.isArray(raw.layers) ? raw.layers.filter((l) => isPlainObject(l)).slice(0, 5000) : [],
     lots: existingLots.sort((a, b) => a.order - b.order),
-    rules: Array.isArray(raw.rules) ? raw.rules : [],
+    rules: Array.isArray(raw.rules)
+      ? raw.rules.filter((r) => isPlainObject(r)).slice(0, 500)
+      : [],
     zones: normalizedZones,
-    backgroundEntities: Array.isArray(raw.backgroundEntities) ? raw.backgroundEntities : [],
-    diagnostics: Array.isArray(raw.diagnostics) ? raw.diagnostics : [],
+    backgroundEntities: Array.isArray(raw.backgroundEntities)
+      ? raw.backgroundEntities.filter((b) => isPlainObject(b)).slice(0, 50000)
+      : [],
+    diagnostics: Array.isArray(raw.diagnostics) ? raw.diagnostics.slice(0, 1000) : [],
   };
 
   refreshAnomalies(plan);
@@ -418,11 +597,35 @@ function normalizeImportedPlan(
 }
 
 async function startServer() {
+  process.on('unhandledRejection', (reason) => {
+    console.error('[Server] Unhandled promise rejection:', reason);
+  });
+  process.on('uncaughtException', (err) => {
+    console.error('[Server] Uncaught exception:', err);
+  });
+
   const app = express();
-  app.use(express.json({ limit: '50mb' }));
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
+
+  const generalApiLimiter = createRateLimiter({ windowMs: 60_000, max: 300 });
+  const sensitiveApiLimiter = createRateLimiter({ windowMs: 60_000, max: 20 });
+  app.use('/api', generalApiLimiter);
+
+  const importJsonParser = express.json({ limit: '25mb' });
+  app.use('/api/documents/import', importJsonParser);
+  app.use('/api/local-workspace/import', importJsonParser);
+  app.use('/api/cad/import-dwg', importJsonParser);
+  app.use(express.json({ limit: '5mb' }));
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
+  const wsTickets = new WsTicketStore(30_000, 128);
 
   function broadcast(type: string, payload: unknown) {
     const msg = JSON.stringify({ type, payload, timestamp: new Date().toISOString() });
@@ -455,6 +658,11 @@ async function startServer() {
   server.on('close', () => clearInterval(wsHeartbeat));
 
   server.on('upgrade', (request, socket, head) => {
+    if (!isAllowedRequestOrigin(request)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     let url: URL;
     try {
       url = new URL(request.url ?? '/', `http://${request.headers.host || '127.0.0.1'}`);
@@ -466,8 +674,8 @@ async function startServer() {
       socket.destroy();
       return;
     }
-    const token = url.searchParams.get('token');
-    if (token !== SESSION_TOKEN) {
+    const ticket = url.searchParams.get('ticket');
+    if (!wsTickets.consume(ticket)) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();
       return;
@@ -502,8 +710,9 @@ async function startServer() {
   });
 
   function requireBearerAuth(req: Request, res: Response, next: NextFunction) {
-    const auth = req.headers.authorization;
-    if (auth !== `Bearer ${SESSION_TOKEN}`) {
+    const auth = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+    const expected = `Bearer ${SESSION_TOKEN}`;
+    if (!auth || !safeEqualString(auth, expected)) {
       res.status(401).json({ error: 'Unauthorized: valid Bearer session token required.' });
       return;
     }
@@ -523,14 +732,30 @@ async function startServer() {
     });
   });
 
-  app.get('/api/session', (_req, res) => {
+  app.get('/api/session', (req, res) => {
+    if (HAS_OUT_OF_BAND_TOKEN) {
+      res.status(403).json({
+        error: 'Session token bootstrap is disabled when an out-of-band token is configured.',
+      });
+      return;
+    }
+    if (!isAllowedRequestOrigin(req)) {
+      res.status(403).json({ error: 'Forbidden origin or host header.' });
+      return;
+    }
     const state = store.getState();
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       token: SESSION_TOKEN,
       safetyMode: state.safetyMode,
       activeDocumentId: state.activeDocumentId,
       preferences: state.preferences,
     });
+  });
+
+  app.post('/api/ws-ticket', requireBearerAuth, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(wsTickets.issue());
   });
 
   // Preferences (Bilingual FR/EN, Theme, Symbology, Progress Brackets, Custom Statuses)
@@ -540,11 +765,11 @@ async function startServer() {
 
   app.patch('/api/preferences', requireBearerAuth, (req, res) => {
     const state = store.getState();
-    const incoming = req.body as Partial<VisualPreferences>;
-    if (!incoming || typeof incoming !== 'object') {
+    if (!isPlainObject(req.body)) {
       res.status(400).json({ error: 'Invalid preferences payload.' });
       return;
     }
+    const incoming = stripDangerousKeysDeep(req.body) as Partial<VisualPreferences>;
     state.preferences = {
       ...state.preferences,
       ...incoming,
@@ -557,22 +782,29 @@ async function startServer() {
   // Document catalog & switching
   app.get('/api/documents', requireBearerAuth, (_req, res) => {
     const state = store.getState();
-    const list = Object.values(state.documents).map((d) => ({
-      id: d.document.id,
-      name: d.document.name,
-      projectName: d.projectName,
-      units: d.document.units,
-      revision: d.document.revision,
-      zoneCount: d.zones.length,
-      sourceType: d.document.sourceType,
-    }));
+    const list = Object.keys(state.documents)
+      .filter((k) => isSafeObjectKey(k) && hasOwn(state.documents, k))
+      .map((k) => state.documents[k])
+      .map((d) => ({
+        id: d.document.id,
+        name: d.document.name,
+        projectName: d.projectName,
+        units: d.document.units,
+        revision: d.document.revision,
+        zoneCount: d.zones.length,
+        sourceType: d.document.sourceType,
+      }));
     res.json({ activeDocumentId: state.activeDocumentId, documents: list });
   });
 
   app.post('/api/documents/switch', requireBearerAuth, (req, res) => {
     const state = store.getState();
-    const { documentId } = req.body as { documentId?: string };
-    if (!documentId || !state.documents[documentId]) {
+    if (!isPlainObject(req.body)) {
+      res.status(400).json({ error: 'Invalid request body.' });
+      return;
+    }
+    const { documentId } = req.body as { documentId?: unknown };
+    if (!isSafeObjectKey(documentId) || !hasOwn(state.documents, documentId)) {
       res.status(404).json({ error: 'Requested drawing not found.' });
       return;
     }
@@ -588,10 +820,13 @@ async function startServer() {
     res.json({ plan, log });
   });
 
-  app.post('/api/documents/import', requireBearerAuth, (req, res) => {
+  app.post('/api/documents/import', sensitiveApiLimiter, requireBearerAuth, (req, res) => {
+    if (!isPlainObject(req.body)) {
+      res.status(400).json({ error: 'Invalid PlanDocument v1.0 schema.' });
+      return;
+    }
     const incoming = req.body as Partial<PlanDocument>;
     if (
-      !incoming ||
       incoming.schemaVersion !== '1.0' ||
       !Array.isArray(incoming.zones)
     ) {
@@ -648,17 +883,26 @@ async function startServer() {
 
   app.post('/api/lots', requireBearerAuth, (req, res) => {
     const plan = getActivePlan();
-    const { code, name, colorHex } = req.body as Partial<LotEntity>;
-    if (!name || !name.trim()) {
-      res.status(400).json({ error: 'Lot name is required.' });
+    if (!isPlainObject(req.body)) {
+      res.status(400).json({ error: 'Invalid lot payload.' });
+      return;
+    }
+    const { code, name, colorHex } = req.body as { code?: unknown; name?: unknown; colorHex?: unknown };
+    if (typeof name !== 'string' || !name.trim()) {
+      res.status(400).json({ error: 'Lot name is required and must be a string.' });
+      return;
+    }
+    if (code !== undefined && typeof code !== 'string') {
+      res.status(400).json({ error: 'Lot code must be a string.' });
       return;
     }
     const lots = plan.lots ?? [];
+    const cleanCode = typeof code === 'string' && code.trim() ? code.trim().slice(0, 40) : `LOT-${lots.length + 1}`;
     const newLot: LotEntity = {
       id: `lot-${crypto.randomBytes(4).toString('hex')}`,
-      code: (code?.trim() || `LOT-${lots.length + 1}`).toUpperCase(),
-      name: name.trim(),
-      colorHex: colorHex || '#0284C7',
+      code: cleanCode.toUpperCase(),
+      name: name.trim().slice(0, 120),
+      colorHex: typeof colorHex === 'string' && colorHex.trim() ? colorHex.trim().slice(0, 24) : '#0284C7',
       order: lots.length + 1,
       visible: true,
     };
@@ -681,10 +925,14 @@ async function startServer() {
       res.status(404).json({ error: 'Lot not found.' });
       return;
     }
+    if (!isPlainObject(req.body)) {
+      res.status(400).json({ error: 'Invalid lot payload.' });
+      return;
+    }
     const { name, code, colorHex, visible } = req.body as Partial<LotEntity>;
-    if (typeof name === 'string' && name.trim()) lot.name = name.trim();
-    if (typeof code === 'string' && code.trim()) lot.code = code.trim().toUpperCase();
-    if (typeof colorHex === 'string') lot.colorHex = colorHex;
+    if (typeof name === 'string' && name.trim()) lot.name = name.trim().slice(0, 120);
+    if (typeof code === 'string' && code.trim()) lot.code = code.trim().slice(0, 40).toUpperCase();
+    if (typeof colorHex === 'string') lot.colorHex = colorHex.slice(0, 24);
     if (typeof visible === 'boolean') lot.visible = visible;
 
     for (const z of plan.zones) {
@@ -734,12 +982,44 @@ async function startServer() {
 
   app.put('/api/rules', requireBearerAuth, (req, res) => {
     const plan = getActivePlan();
-    const rules = req.body as ClassificationRule[];
-    if (!Array.isArray(rules)) {
-      res.status(400).json({ error: 'Rules array required.' });
+    const rules = req.body as unknown;
+    if (!Array.isArray(rules) || rules.length > 200) {
+      res.status(400).json({ error: 'Rules array required (max 200).' });
       return;
     }
-    plan.rules = rules;
+    const cleanRules: ClassificationRule[] = [];
+    for (const item of rules) {
+      if (!isPlainObject(item)) {
+        res.status(400).json({ error: 'Each classification rule must be an object.' });
+        return;
+      }
+      const matchType = sanitizeString(item.matchType, '', 40);
+      const pattern = typeof item.pattern === 'string' ? item.pattern.trim() : '';
+      if (!pattern || pattern.length > 120) {
+        res.status(400).json({ error: 'Each rule pattern must be a non-empty string (max 120 chars).' });
+        return;
+      }
+      if (matchType === 'codeRegex') {
+        const check = validateSafeRegex(pattern);
+        if (!check.ok) {
+          res.status(400).json({
+            error: `Expression régulière invalide ou non sécurisée ("${pattern}") : ${check.reason}`,
+          });
+          return;
+        }
+      }
+      cleanRules.push({
+        ...(stripDangerousKeysDeep(item) as unknown as ClassificationRule),
+        id: sanitizeString(item.id, `rule-${crypto.randomBytes(4).toString('hex')}`, 80),
+        name: sanitizeString(item.name, 'Rule', 120),
+        pattern,
+        matchType: matchType as ClassificationRule['matchType'],
+        enabled: Boolean(item.enabled),
+        priority: sanitizeFiniteNumber(item.priority, cleanRules.length + 1),
+        targetLotId: sanitizeString(item.targetLotId, 'lot-unassigned', 80),
+      });
+    }
+    plan.rules = cleanRules;
     store.save();
     broadcast('plan:updated', { plan });
     res.json({ rules: plan.rules });
@@ -748,6 +1028,10 @@ async function startServer() {
   // Batch Zone Operations (Classification, Lot Assignment, Renaming, Status, Validation)
   app.post('/api/zones/batch', requireBearerAuth, (req, res) => {
     const plan = getActivePlan();
+    if (!isPlainObject(req.body)) {
+      res.status(400).json({ error: 'Invalid batch payload.' });
+      return;
+    }
     const { updates, actionLabel } = req.body as {
       updates?: Array<{
         uuid: string;
@@ -762,8 +1046,8 @@ async function startServer() {
       actionLabel?: string;
     };
 
-    if (!Array.isArray(updates) || updates.length === 0) {
-      res.status(400).json({ error: 'Batch updates array is required.' });
+    if (!Array.isArray(updates) || updates.length === 0 || updates.length > 2000) {
+      res.status(400).json({ error: 'Batch updates array is required (1-2000 items).' });
       return;
     }
 
@@ -771,34 +1055,37 @@ async function startServer() {
     let modifiedCount = 0;
 
     for (const u of updates) {
+      if (!isPlainObject(u) || typeof u.uuid !== 'string') continue;
       const z = plan.zones.find((item) => item.uuid === u.uuid);
       if (!z) continue;
 
-      if (u.lotId && lotMap.has(u.lotId)) {
+      if (typeof u.lotId === 'string' && lotMap.has(u.lotId)) {
         const lot = lotMap.get(u.lotId)!;
         pushZoneHistory(z, 'lot', z.metadata.lot, `${lot.code} · ${lot.name}`, 'BatchRule');
         z.metadata.lotId = lot.id;
         z.metadata.lot = `${lot.code} · ${lot.name}`;
       }
       if (typeof u.category === 'string' && u.category.trim()) {
-        z.metadata.category = u.category.trim();
+        z.metadata.category = u.category.trim().slice(0, 120);
       }
       if (typeof u.code === 'string' && u.code.trim()) {
-        pushZoneHistory(z, 'code', z.code, u.code.trim(), 'BatchRule');
-        z.code = u.code.trim();
-        z.metadata.code = u.code.trim();
+        const cleanCode = u.code.trim().slice(0, 120);
+        pushZoneHistory(z, 'code', z.code, cleanCode, 'BatchRule');
+        z.code = cleanCode;
+        z.metadata.code = cleanCode;
       }
       if (typeof u.status === 'string' && u.status.trim()) {
-        pushZoneHistory(z, 'status', z.metadata.status, u.status, 'BatchRule');
-        z.metadata.status = u.status;
+        const cleanStatus = u.status.trim().slice(0, 80);
+        pushZoneHistory(z, 'status', z.metadata.status, cleanStatus, 'BatchRule');
+        z.metadata.status = cleanStatus;
       }
-      if (typeof u.progress === 'number' && !Number.isNaN(u.progress)) {
+      if (typeof u.progress === 'number' && Number.isFinite(u.progress)) {
         const clamped = Math.min(100, Math.max(0, u.progress));
         pushZoneHistory(z, 'progress', `${z.metadata.progress}%`, `${clamped}%`, 'BatchRule');
         z.metadata.progress = clamped;
       }
       if (typeof u.customColor === 'string') {
-        z.metadata.customColor = u.customColor;
+        z.metadata.customColor = u.customColor.slice(0, 32);
       }
       if (u.validationStatus && VALID_VALIDATION_STATES.has(u.validationStatus)) {
         pushZoneHistory(
@@ -899,7 +1186,7 @@ async function startServer() {
     res.json({ zone, plan, log });
   });
 
-  app.get('/api/sync-status', requireBearerAuth, async (_req, res) => {
+  app.get('/api/sync-status', requireBearerAuth, asyncHandler(async (_req, res) => {
     const state = store.getState();
     const plan = getActivePlan();
     const bridge = await callLocalAutoCadBridge<{
@@ -928,16 +1215,19 @@ async function startServer() {
       documentRevision: plan.document.revision,
       sourceType: plan.document.sourceType,
     });
-  });
+  }));
 
-  app.post('/api/sync', requireBearerAuth, async (_req, res) => {
+  app.post('/api/sync', requireBearerAuth, asyncHandler(async (_req, res) => {
     const state = store.getState();
     const currentPlan = getActivePlan();
     const bridge = await callLocalAutoCadBridge<Partial<PlanDocument>>('POST', '/api/sync', undefined, 30000);
 
     if (bridge.reachable && bridge.status === 200 && bridge.data && Array.isArray(bridge.data.zones)) {
       const normalized = normalizeImportedPlan(bridge.data, 'LIVE_AUTOCAD');
-      const merged = mergeWithExistingAppState(normalized, state.documents[normalized.document.id] ?? currentPlan);
+      const existing = hasOwn(state.documents, normalized.document.id)
+        ? state.documents[normalized.document.id]
+        : currentPlan;
+      const merged = mergeWithExistingAppState(normalized, existing);
       state.documents[merged.document.id] = merged;
       state.activeDocumentId = merged.document.id;
       const log = appendLog({
@@ -966,10 +1256,14 @@ async function startServer() {
       sourceUnavailable: true,
       log,
     });
-  });
+  }));
 
-  app.post('/api/safety-mode', requireBearerAuth, async (req, res) => {
+  app.post('/api/safety-mode', requireBearerAuth, asyncHandler(async (req, res) => {
     const state = store.getState();
+    if (!isPlainObject(req.body)) {
+      res.status(400).json({ error: 'Invalid synchronization safety mode payload.' });
+      return;
+    }
     const { mode } = req.body as { mode?: SyncMode };
     if (!mode || !VALID_MODES.has(mode)) {
       res.status(400).json({ error: 'Invalid synchronization safety mode.' });
@@ -1000,7 +1294,7 @@ async function startServer() {
       autoCadMessage: autoCadSynced ? 'Confirmed by AutoCAD Bridge.' : bridge.error,
       log,
     });
-  });
+  }));
 
   // Configurable AutoCAD extraction filter (persisted in disk store)
   const storedFilter = store.getState().extractionFilter;
@@ -1017,7 +1311,7 @@ async function startServer() {
     writeMissingUuidsToDictionary: Boolean(storedFilter?.writeMissingUuidsToDictionary ?? false),
   };
 
-  app.get('/api/extraction-filter', requireBearerAuth, async (_req, res) => {
+  app.get('/api/extraction-filter', requireBearerAuth, asyncHandler(async (_req, res) => {
     const bridge = await callLocalAutoCadBridge<Partial<typeof currentExtractionFilter>>(
       'GET',
       '/api/extraction-filter',
@@ -1040,10 +1334,10 @@ async function startServer() {
       return;
     }
     res.json({ filter: currentExtractionFilter, autoCadSynced: false });
-  });
+  }));
 
-  app.post('/api/extraction-filter', requireBearerAuth, async (req, res) => {
-    const body = (req.body ?? {}) as Record<string, unknown>;
+  app.post('/api/extraction-filter', requireBearerAuth, asyncHandler(async (req, res) => {
+    const body = isPlainObject(req.body) ? req.body : {};
     const rawPrefixes = Array.isArray(body.layerPrefixes) ? body.layerPrefixes : ['DASH_'];
     const cleanedPrefixes = Array.from(
       new Set(
@@ -1080,10 +1374,10 @@ async function startServer() {
       const state = store.getState();
       const currentPlan = getActivePlan();
       const normalized = normalizeImportedPlan(bridge.data.plan, 'LIVE_AUTOCAD');
-      updatedPlan = mergeWithExistingAppState(
-        normalized,
-        state.documents[normalized.document.id] ?? currentPlan
-      );
+      const existing = hasOwn(state.documents, normalized.document.id)
+        ? state.documents[normalized.document.id]
+        : currentPlan;
+      updatedPlan = mergeWithExistingAppState(normalized, existing);
       state.documents[updatedPlan.document.id] = updatedPlan;
       state.activeDocumentId = updatedPlan.document.id;
       store.save();
@@ -1109,7 +1403,7 @@ async function startServer() {
       plan: updatedPlan,
       log,
     });
-  });
+  }));
 
   // Plan Version History & Snapshot Comparison Endpoints (capped at 20 per document)
   const MAX_SNAPSHOTS_PER_DOC = 20;
@@ -1135,19 +1429,22 @@ async function startServer() {
 
   app.get('/api/snapshots', requireBearerAuth, (req, res) => {
     const state = store.getState();
-    const docId = typeof req.query.documentId === 'string' && req.query.documentId.trim()
-      ? req.query.documentId.trim()
-      : getActivePlan().document.id;
-    const list = state.snapshots?.[docId] ?? [];
-    res.json(
-      list.map(({ plan: _omit, ...summary }) => summary)
-    );
+    const rawDocId = typeof req.query.documentId === 'string' ? req.query.documentId.trim() : '';
+    const docId = isSafeObjectKey(rawDocId) ? rawDocId : getActivePlan().document.id;
+    const list =
+      state.snapshots && isSafeObjectKey(docId) && hasOwn(state.snapshots, docId)
+        ? state.snapshots[docId] ?? []
+        : [];
+    res.json(list.map(({ plan: _omit, ...summary }) => summary));
   });
 
   app.get('/api/snapshots/:id', requireBearerAuth, (req, res) => {
     const state = store.getState();
     const docId = getActivePlan().document.id;
-    const list = state.snapshots?.[docId] ?? [];
+    const list =
+      state.snapshots && isSafeObjectKey(docId) && hasOwn(state.snapshots, docId)
+        ? state.snapshots[docId] ?? []
+        : [];
     const snap = list.find((s) => s.id === req.params.id);
     if (!snap) {
       res.status(404).json({ error: 'Snapshot not found.' });
@@ -1159,7 +1456,7 @@ async function startServer() {
   app.post('/api/snapshots', requireBearerAuth, (req, res) => {
     const state = store.getState();
     const plan = getActivePlan();
-    const { label, note } = (req.body ?? {}) as { label?: string; note?: string };
+    const { label, note } = isPlainObject(req.body) ? (req.body as { label?: unknown; note?: unknown }) : {};
     const cleanLabel =
       typeof label === 'string' && label.trim()
         ? label.trim().slice(0, 120)
@@ -1178,9 +1475,10 @@ async function startServer() {
       plan: JSON.parse(JSON.stringify(plan)) as PlanDocument,
     };
 
-    if (!state.snapshots) state.snapshots = {};
-    const existingList = state.snapshots[plan.document.id] ?? [];
-    state.snapshots[plan.document.id] = [snapshot, ...existingList].slice(0, MAX_SNAPSHOTS_PER_DOC);
+    const snapshotsMap = state.snapshots ?? (Object.create(null) as NonNullable<typeof state.snapshots>);
+    state.snapshots = snapshotsMap;
+    const existingList = hasOwn(snapshotsMap, plan.document.id) ? snapshotsMap[plan.document.id] ?? [] : [];
+    snapshotsMap[plan.document.id] = [snapshot, ...existingList].slice(0, MAX_SNAPSHOTS_PER_DOC);
     store.save();
 
     const log = appendLog({
@@ -1196,7 +1494,10 @@ async function startServer() {
   app.post('/api/snapshots/:id/restore', requireBearerAuth, (req, res) => {
     const state = store.getState();
     const docId = getActivePlan().document.id;
-    const list = state.snapshots?.[docId] ?? [];
+    const list =
+      state.snapshots && isSafeObjectKey(docId) && hasOwn(state.snapshots, docId)
+        ? state.snapshots[docId] ?? []
+        : [];
     const snap = list.find((s) => s.id === req.params.id);
     if (!snap) {
       res.status(404).json({ error: 'Snapshot not found.' });
@@ -1221,14 +1522,18 @@ async function startServer() {
   app.delete('/api/snapshots/:id', requireBearerAuth, (req, res) => {
     const state = store.getState();
     const docId = getActivePlan().document.id;
-    const list = state.snapshots?.[docId] ?? [];
+    const list =
+      state.snapshots && isSafeObjectKey(docId) && hasOwn(state.snapshots, docId)
+        ? state.snapshots[docId] ?? []
+        : [];
     const next = list.filter((s) => s.id !== req.params.id);
     if (next.length === list.length) {
       res.status(404).json({ error: 'Snapshot not found.' });
       return;
     }
-    if (!state.snapshots) state.snapshots = {};
-    state.snapshots[docId] = next;
+    const snapshotsMap = state.snapshots ?? (Object.create(null) as NonNullable<typeof state.snapshots>);
+    state.snapshots = snapshotsMap;
+    snapshotsMap[docId] = next;
     store.save();
     res.json({ ok: true });
   });
@@ -1334,9 +1639,13 @@ async function startServer() {
     res.send(JSON.stringify(bundle, null, 2));
   });
 
-  app.post('/api/local-workspace/import', requireBearerAuth, (req, res) => {
+  app.post('/api/local-workspace/import', sensitiveApiLimiter, requireBearerAuth, (req, res) => {
     const state = store.getState();
-    const body = (req.body ?? {}) as {
+    if (!isPlainObject(req.body)) {
+      res.status(400).json({ error: 'Fichier de workspace local invalide (format attendu : KJL_LOCAL_WORKSPACE_V1).' });
+      return;
+    }
+    const body = stripDangerousKeysDeep(req.body) as {
       format?: string;
       activePlan?: Partial<PlanDocument>;
       snapshots?: Array<Record<string, unknown>>;
@@ -1353,12 +1662,18 @@ async function startServer() {
     state.activeDocumentId = normalized.document.id;
 
     if (Array.isArray(body.snapshots)) {
-      if (!state.snapshots) state.snapshots = {};
-      state.snapshots[normalized.document.id] = body.snapshots.slice(0, MAX_SNAPSHOTS_PER_DOC) as unknown as typeof state.snapshots[string];
+      const snapshotsMap = state.snapshots ?? (Object.create(null) as NonNullable<typeof state.snapshots>);
+      state.snapshots = snapshotsMap;
+      snapshotsMap[normalized.document.id] = body.snapshots
+        .filter((s) => isPlainObject(s) && typeof s.id === 'string' && isPlainObject(s.plan))
+        .slice(0, MAX_SNAPSHOTS_PER_DOC) as unknown as typeof snapshotsMap[string];
     }
     if (body.extractionFilter && Array.isArray(body.extractionFilter.layerPrefixes)) {
       currentExtractionFilter = {
-        layerPrefixes: body.extractionFilter.layerPrefixes.slice(0, 20),
+        layerPrefixes: body.extractionFilter.layerPrefixes
+          .filter((p): p is string => typeof p === 'string' && p.trim().length > 0 && p.trim().length <= 64)
+          .map((p) => p.trim())
+          .slice(0, 20),
         strictLayerPrefixFilter: Boolean(body.extractionFilter.strictLayerPrefixFilter ?? true),
         includeLockedLayers: Boolean(body.extractionFilter.includeLockedLayers ?? true),
         includeFrozenLayers: Boolean(body.extractionFilter.includeFrozenLayers ?? false),
@@ -1369,7 +1684,15 @@ async function startServer() {
       state.extractionFilter = currentExtractionFilter;
     }
     if (Array.isArray(body.teamProfiles) && body.teamProfiles.length > 0) {
-      state.teamProfiles = body.teamProfiles.slice(0, 50);
+      state.teamProfiles = body.teamProfiles
+        .filter((p) => isPlainObject(p) && typeof p.id === 'string' && typeof p.name === 'string')
+        .slice(0, 50)
+        .map((p) => ({
+          id: sanitizeString(p.id, `prof-${crypto.randomBytes(3).toString('hex')}`, 80),
+          name: sanitizeString(p.name, 'Membre', 80),
+          role: p.role === 'owner' || p.role === 'editor' || p.role === 'viewer' ? p.role : 'editor',
+          createdAt: sanitizeString(p.createdAt, new Date().toISOString(), 64),
+        }));
     }
     store.save();
 
@@ -1385,7 +1708,7 @@ async function startServer() {
 
 
 
-  app.post('/api/zoom/:uuid', requireBearerAuth, async (req, res) => {
+  app.post('/api/zoom/:uuid', requireBearerAuth, asyncHandler(async (req, res) => {
     const zone = getActivePlan().zones.find((z) => z.uuid === req.params.uuid);
     if (!zone) {
       res.status(404).json({ error: 'Zone not found.' });
@@ -1429,9 +1752,9 @@ async function startServer() {
       return;
     }
     res.json({ ok: true, confirmedByAutoCAD: true, uuid: zone.uuid, handle: zone.handle, log });
-  });
+  }));
 
-  app.post('/api/select/:uuid', requireBearerAuth, async (req, res) => {
+  app.post('/api/select/:uuid', requireBearerAuth, asyncHandler(async (req, res) => {
     const zone = getActivePlan().zones.find((z) => z.uuid === req.params.uuid);
     if (!zone) {
       res.status(404).json({ error: 'Zone not found.' });
@@ -1475,9 +1798,9 @@ async function startServer() {
       return;
     }
     res.json({ ok: true, confirmedByAutoCAD: true, uuid: zone.uuid, handle: zone.handle, log });
-  });
+  }));
 
-  app.patch('/api/zones/:uuid/metadata', requireBearerAuth, async (req, res) => {
+  app.patch('/api/zones/:uuid/metadata', requireBearerAuth, asyncHandler(async (req, res) => {
     const state = store.getState();
     const plan = getActivePlan();
     const zone = plan.zones.find((z) => z.uuid === req.params.uuid);
@@ -1486,28 +1809,35 @@ async function startServer() {
       return;
     }
 
+    if (!isPlainObject(req.body)) {
+      res.status(400).json({ error: 'Invalid request body.' });
+      return;
+    }
+
     const { metadata, expectedRevision, forceOverwrite, appOnly } = req.body as {
-      metadata?: Partial<ZoneMetadata>;
+      metadata?: unknown;
       expectedRevision?: number;
       forceOverwrite?: boolean;
       appOnly?: boolean;
     };
 
-    if (!metadata || typeof metadata !== 'object') {
+    if (!isPlainObject(metadata)) {
       res.status(400).json({ error: 'Invalid metadata payload.' });
       return;
     }
 
-    const nextProgress =
-      metadata.progress !== undefined
-        ? Math.min(100, Math.max(0, Number(metadata.progress)))
-        : zone.metadata.progress;
-    if (Number.isNaN(nextProgress)) {
-      res.status(400).json({ error: 'Progress must be a numeric percentage (0-100).' });
+    const rawProgress = metadata.progress !== undefined ? Number(metadata.progress) : zone.metadata.progress;
+    if (metadata.progress !== undefined && (typeof metadata.progress === 'boolean' || !Number.isFinite(rawProgress))) {
+      res.status(400).json({ error: 'Progress must be a finite numeric percentage (0-100).' });
       return;
     }
+    const nextProgress = Math.min(100, Math.max(0, rawProgress));
 
-    const nextStatus = (metadata.status ?? zone.metadata.status).trim();
+    if (metadata.status !== undefined && typeof metadata.status !== 'string') {
+      res.status(400).json({ error: 'Status must be a string.' });
+      return;
+    }
+    const nextStatus = (typeof metadata.status === 'string' ? metadata.status : zone.metadata.status).trim().slice(0, 80);
     if (!nextStatus) {
       res.status(400).json({ error: 'Status cannot be empty.' });
       return;
@@ -1515,20 +1845,30 @@ async function startServer() {
 
     const candidateMeta: ZoneMetadata = {
       ...zone.metadata,
-      code: typeof metadata.code === 'string' && metadata.code.trim() ? metadata.code.trim() : zone.metadata.code,
-      name: typeof metadata.name === 'string' && metadata.name.trim() ? metadata.name.trim() : zone.metadata.name,
-      lot: typeof metadata.lot === 'string' ? metadata.lot.trim() : zone.metadata.lot,
-      lotId: typeof metadata.lotId === 'string' ? metadata.lotId : zone.metadata.lotId,
-      contractor: typeof metadata.contractor === 'string' ? metadata.contractor.trim() : zone.metadata.contractor,
-      responsible: typeof metadata.responsible === 'string' ? metadata.responsible.trim() : zone.metadata.responsible,
-      startDate: typeof metadata.startDate === 'string' ? metadata.startDate : zone.metadata.startDate,
-      endDate: typeof metadata.endDate === 'string' ? metadata.endDate : zone.metadata.endDate,
-      actualEndDate: typeof metadata.actualEndDate === 'string' ? metadata.actualEndDate : zone.metadata.actualEndDate,
-      observations: typeof metadata.observations === 'string' ? metadata.observations : zone.metadata.observations,
+      code:
+        typeof metadata.code === 'string' && metadata.code.trim()
+          ? metadata.code.trim().slice(0, 120)
+          : zone.metadata.code,
+      name:
+        typeof metadata.name === 'string' && metadata.name.trim()
+          ? metadata.name.trim().slice(0, 200)
+          : zone.metadata.name,
+      lot: typeof metadata.lot === 'string' ? metadata.lot.trim().slice(0, 120) : zone.metadata.lot,
+      lotId: typeof metadata.lotId === 'string' ? metadata.lotId.slice(0, 80) : zone.metadata.lotId,
+      contractor:
+        typeof metadata.contractor === 'string' ? metadata.contractor.trim().slice(0, 160) : zone.metadata.contractor,
+      responsible:
+        typeof metadata.responsible === 'string' ? metadata.responsible.trim().slice(0, 160) : zone.metadata.responsible,
+      startDate: typeof metadata.startDate === 'string' ? metadata.startDate.slice(0, 40) : zone.metadata.startDate,
+      endDate: typeof metadata.endDate === 'string' ? metadata.endDate.slice(0, 40) : zone.metadata.endDate,
+      actualEndDate:
+        typeof metadata.actualEndDate === 'string' ? metadata.actualEndDate.slice(0, 40) : zone.metadata.actualEndDate,
+      observations:
+        typeof metadata.observations === 'string' ? metadata.observations.slice(0, 2000) : zone.metadata.observations,
       status: nextStatus,
       progress: nextProgress,
       customColor:
-        typeof metadata.customColor === 'string' ? metadata.customColor : zone.metadata.customColor,
+        typeof metadata.customColor === 'string' ? metadata.customColor.slice(0, 32) : zone.metadata.customColor,
       uuid: zone.uuid,
     };
 
@@ -1559,7 +1899,7 @@ async function startServer() {
 
       pushZoneHistory(zone, 'progress', `${zone.metadata.progress}%`, `${nextProgress}%`, 'Dashboard');
       pushZoneHistory(zone, 'status', zone.metadata.status, nextStatus, 'Dashboard');
-      if (metadata.lot && metadata.lot !== zone.metadata.lot) {
+      if (typeof metadata.lot === 'string' && metadata.lot !== zone.metadata.lot) {
         pushZoneHistory(zone, 'lot', zone.metadata.lot, metadata.lot, 'Dashboard');
       }
 
@@ -1690,7 +2030,7 @@ async function startServer() {
 
     pushZoneHistory(zone, 'progress', `${zone.metadata.progress}%`, `${nextProgress}%`, 'Dashboard');
     pushZoneHistory(zone, 'status', zone.metadata.status, nextStatus, 'Dashboard');
-    if (metadata.lot && metadata.lot !== zone.metadata.lot) {
+    if (typeof metadata.lot === 'string' && metadata.lot !== zone.metadata.lot) {
       pushZoneHistory(zone, 'lot', zone.metadata.lot, metadata.lot, 'Dashboard');
     }
 
@@ -1728,7 +2068,7 @@ async function startServer() {
       syncState: 'SYNCED',
       log,
     });
-  });
+  }));
 
   // Explicitly marked DEMO / SIMULATION endpoint — blocked on live AutoCAD drawings
   app.post('/api/cad-event/modify', requireBearerAuth, (req, res) => {
@@ -1816,56 +2156,72 @@ async function startServer() {
     res.type('text/plain; charset=utf-8').send(fs.readFileSync(csPath, 'utf-8'));
   });
 
-  // Deliverable E: Complete ZIP archive (C# Plugin + Electron Desktop Shell + Sample Plans)
-  app.get('/api/bridge-package', requireBearerAuth, async (_req, res) => {
-    try {
-      const zip = new JSZip();
+  // Deliverable E: Complete ZIP archive (allowlisted safe source files only)
+  app.get('/api/bridge-package', sensitiveApiLimiter, requireBearerAuth, asyncHandler(async (_req, res) => {
+    if (process.env.ALLOW_PACKAGE_EXPORT === 'false') {
+      res.status(403).json({ error: 'Package export is disabled on this server.' });
+      return;
+    }
+    const zip = new JSZip();
 
-      const addConstrainedDir = (dirName: string) => {
-        const root = path.resolve(__dirname, dirName);
-        const prefix = root + path.sep;
-        const walk = (dirPath: string, zipFolder: JSZip) => {
-          if (!fs.existsSync(dirPath)) return;
-          for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
-            if (entry.name === 'bin' || entry.name === 'obj' || entry.name === 'node_modules') continue;
+    const addConstrainedDir = (dirName: string) => {
+      const root = path.resolve(__dirname, dirName);
+      const prefix = root + path.sep;
+      const walk = (dirPath: string, zipFolder: JSZip) => {
+        if (!fs.existsSync(dirPath)) return;
+        for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+          const lowerName = entry.name.toLowerCase();
+          if (entry.isDirectory()) {
+            if (PACKAGE_EXCLUDED_DIRS.has(lowerName)) continue;
             const full = path.resolve(dirPath, entry.name);
             if (!full.startsWith(prefix) && full !== root) continue;
-            if (entry.isDirectory()) {
-              walk(full, zipFolder.folder(entry.name)!);
-            } else {
-              zipFolder.file(entry.name, fs.readFileSync(full));
-            }
+            walk(full, zipFolder.folder(entry.name)!);
+            continue;
           }
-        };
-        walk(root, zip.folder(dirName)!);
+          if (!entry.isFile()) continue;
+          if (
+            lowerName.startsWith('.env') ||
+            PACKAGE_EXCLUDED_FILES.has(lowerName) ||
+            lowerName.endsWith('.user') ||
+            lowerName.endsWith('.key') ||
+            lowerName.endsWith('.pem') ||
+            lowerName.endsWith('.pfx') ||
+            lowerName.endsWith('.log')
+          ) {
+            continue;
+          }
+          const ext = path.extname(lowerName);
+          if (!PACKAGE_ALLOWED_EXTENSIONS.has(ext)) continue;
+          const full = path.resolve(dirPath, entry.name);
+          if (!full.startsWith(prefix)) continue;
+          zipFolder.file(entry.name, fs.readFileSync(full));
+        }
       };
+      walk(root, zip.folder(dirName)!);
+    };
 
-      addConstrainedDir('autocad-bridge');
-      addConstrainedDir('electron');
+    addConstrainedDir('autocad-bridge');
+    addConstrainedDir('electron');
 
-      const activePlan = getActivePlan();
-      zip.file(
-        `sample-plans/${activePlan.document.name.replace(/\.dwg$/i, '')}.kjl-plan.json`,
-        JSON.stringify(activePlan, null, 2)
-      );
+    const activePlan = getActivePlan();
+    zip.file(
+      `sample-plans/${activePlan.document.name.replace(/\.dwg$/i, '').replace(/[^a-zA-Z0-9._-]/g, '_')}.kjl-plan.json`,
+      JSON.stringify(activePlan, null, 2)
+    );
 
-      const buffer = await zip.generateAsync({ type: 'nodebuffer' });
-      res.setHeader('Content-Type', 'application/zip');
-      res.setHeader(
-        'Content-Disposition',
-        'attachment; filename="KJL-AutoCAD-Plan-Intelligence-Package.zip"'
-      );
-      res.send(buffer);
-    } catch (err) {
-      res.status(500).json({ error: (err as Error).message });
-    }
-  });
+    const buffer = await zip.generateAsync({ type: 'nodebuffer' });
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader(
+      'Content-Disposition',
+      'attachment; filename="KJL-AutoCAD-Plan-Intelligence-Package.zip"'
+    );
+    res.send(buffer);
+  }));
 
   // Automatic Windows AutoCAD .bundle deployment & local session discovery
   function getWindowsBundleInfo() {
     const isWindows = process.platform === 'win32';
     const appData = process.env.APPDATA || '';
-    const localAppData = process.env.LOCALAPPDATA || '';
     const bundlePath = appData
       ? path.join(appData, 'Autodesk', 'ApplicationPlugins', 'KjlsmartplanBridge.bundle')
       : '';
@@ -1887,15 +2243,24 @@ async function startServer() {
     }
 
     const validatedSession = readLocalBridgeSession();
+    // Never expose the raw AutoCAD Bridge bearer token to HTTP clients
     const activeSession: {
       url: string;
-      token: string;
+      hasToken: boolean;
       dwg?: string;
       pid?: number;
       updatedAt?: string;
       reachable?: boolean;
       error?: string;
-    } | null = validatedSession ? { ...validatedSession } : null;
+    } | null = validatedSession
+      ? {
+          url: validatedSession.url,
+          hasToken: Boolean(validatedSession.token),
+          dwg: validatedSession.dwg,
+          pid: validatedSession.pid,
+          updatedAt: validatedSession.updatedAt,
+        }
+      : null;
 
     return {
       isWindows,
@@ -1907,7 +2272,7 @@ async function startServer() {
     };
   }
 
-  app.get('/api/bridge/deploy-status', requireBearerAuth, async (_req, res) => {
+  app.get('/api/bridge/deploy-status', requireBearerAuth, asyncHandler(async (_req, res) => {
     const info = getWindowsBundleInfo();
     if (info.activeSession) {
       const probe = await callLocalAutoCadBridge<{
@@ -1924,9 +2289,9 @@ async function startServer() {
       }
     }
     res.json(info);
-  });
+  }));
 
-  app.post('/api/bridge/deploy', requireBearerAuth, (req, res) => {
+  app.post('/api/bridge/deploy', sensitiveApiLimiter, requireBearerAuth, (req, res) => {
     if (process.platform !== 'win32') {
       res.status(400).json({
         error:
@@ -1972,7 +2337,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/bridge/uninstall', requireBearerAuth, (_req, res) => {
+  app.post('/api/bridge/uninstall', sensitiveApiLimiter, requireBearerAuth, (_req, res) => {
     if (process.platform !== 'win32') {
       res.status(400).json({ error: 'Windows local server required.' });
       return;
@@ -2030,7 +2395,7 @@ async function startServer() {
   }
 
   // Direct read of the currently active DWG inside running AutoCAD via .bundle Bridge
-  app.post('/api/cad/read-active-dwg', requireBearerAuth, async (_req, res) => {
+  app.post('/api/cad/read-active-dwg', requireBearerAuth, asyncHandler(async (_req, res) => {
     if (process.platform !== 'win32') {
       res.status(400).json({
         error: 'La lecture directe AutoCAD nécessite Windows avec le serveur lancé en local (npm run dev).',
@@ -2054,7 +2419,8 @@ async function startServer() {
 
     const plan = normalizeImportedPlan(bridge.data, 'LIVE_AUTOCAD');
     const state = store.getState();
-    const merged = mergeWithExistingAppState(plan, state.documents[plan.document.id]);
+    const existing = hasOwn(state.documents, plan.document.id) ? state.documents[plan.document.id] : undefined;
+    const merged = mergeWithExistingAppState(plan, existing);
     state.documents[merged.document.id] = merged;
     state.activeDocumentId = merged.document.id;
     const log = appendLog({
@@ -2065,15 +2431,32 @@ async function startServer() {
     });
     broadcast('plan:updated', { plan: merged, log });
     res.json({ plan: merged, log, dwg: bridge.session?.dwg || merged.document.name });
-  });
+  }));
 
   // Native .DWG file import via AutoCAD .bundle Bridge (POST /api/dwg/read) or headless accoreconsole.exe
-  app.post('/api/cad/import-dwg', requireBearerAuth, async (req, res) => {
-    const { fileName, base64, filePath } = (req.body || {}) as {
-      fileName?: string;
-      base64?: string;
-      filePath?: string;
+  app.post('/api/cad/import-dwg', sensitiveApiLimiter, requireBearerAuth, asyncHandler(async (req, res) => {
+    if (!isPlainObject(req.body)) {
+      res.status(400).json({ error: 'Invalid DWG import payload.' });
+      return;
+    }
+    const { fileName, base64, filePath } = req.body as {
+      fileName?: unknown;
+      base64?: unknown;
+      filePath?: unknown;
     };
+
+    if (fileName !== undefined && typeof fileName !== 'string') {
+      res.status(400).json({ error: 'fileName must be a string.' });
+      return;
+    }
+    if (base64 !== undefined && typeof base64 !== 'string') {
+      res.status(400).json({ error: 'base64 content must be a string.' });
+      return;
+    }
+    if (filePath !== undefined && typeof filePath !== 'string') {
+      res.status(400).json({ error: 'filePath must be a string.' });
+      return;
+    }
 
     if (!fileName && !filePath) {
       res.status(400).json({ error: 'fileName or filePath is required.' });
@@ -2083,6 +2466,29 @@ async function startServer() {
       res.status(400).json({ error: 'base64 DWG content or filePath is required.' });
       return;
     }
+
+    let confinedFilePath: string | undefined;
+    if (filePath) {
+      if (!fs.existsSync(DWG_IMPORT_DIR)) {
+        fs.mkdirSync(DWG_IMPORT_DIR, { recursive: true, mode: 0o700 });
+      }
+      const checked = resolveConfinedFilePath(ALLOWED_DWG_IMPORT_DIRS, filePath, ['.dwg']);
+      if (!checked.ok) {
+        res.status(400).json({ error: checked.error });
+        return;
+      }
+      confinedFilePath = checked.resolvedPath;
+    }
+
+    let decodedDwgBuffer: Buffer | undefined;
+    if (base64) {
+      decodedDwgBuffer = Buffer.from(base64, 'base64');
+      if (decodedDwgBuffer.length === 0 || decodedDwgBuffer.length > MAX_DWG_BYTES) {
+        res.status(400).json({ error: 'Invalid or oversized DWG payload (max 20 MB).' });
+        return;
+      }
+    }
+
     if (process.platform !== 'win32') {
       res.status(400).json({
         error:
@@ -2091,18 +2497,14 @@ async function startServer() {
       return;
     }
 
-    if (filePath && path.extname(filePath).toLowerCase() !== '.dwg') {
-      res.status(400).json({ error: 'Only .dwg file paths are allowed for native DWG import.' });
-      return;
-    }
-
-    const safeFileName = path.basename(fileName || filePath || 'imported.dwg');
+    const rawName = path.basename(fileName || confinedFilePath || 'imported.dwg');
+    const safeFileName = rawName.replace(/[^a-zA-Z0-9._-]/g, '_') || 'imported.dwg';
 
     // Strategy 1: Live running AutoCAD Bridge (.bundle DLL -> POST /api/dwg/read)
     const liveRead = await callLocalAutoCadBridge<Partial<PlanDocument>>(
       'POST',
       '/api/dwg/read',
-      { fileName: safeFileName, base64, filePath },
+      { fileName: safeFileName, base64, filePath: confinedFilePath },
       45000
     );
     if (liveRead.reachable && liveRead.status === 200 && liveRead.data) {
@@ -2134,12 +2536,12 @@ async function startServer() {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kjl-dwg-'));
     try {
       const targetDwgPath =
-        filePath && fs.existsSync(filePath)
-          ? filePath
-          : path.join(tempDir, safeFileName.endsWith('.dwg') ? safeFileName : `${safeFileName}.dwg`);
+        confinedFilePath && !decodedDwgBuffer
+          ? confinedFilePath
+          : path.join(tempDir, safeFileName.toLowerCase().endsWith('.dwg') ? safeFileName : `${safeFileName}.dwg`);
 
-      if (base64) {
-        fs.writeFileSync(targetDwgPath, Buffer.from(base64, 'base64'));
+      if (decodedDwgBuffer) {
+        fs.writeFileSync(targetDwgPath, decodedDwgBuffer, { mode: 0o600 });
       }
 
       const outJsonPath = path.join(tempDir, 'extracted-plan.json');
@@ -2208,6 +2610,24 @@ async function startServer() {
         // ignore temp cleanup errors
       }
     }
+  }));
+
+  // Global API error handler — prevents malformed JSON or async rejections from crashing the server
+  app.use('/api', (err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const e = err as { status?: number; statusCode?: number; type?: string; message?: string };
+    if (e?.type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Requête JSON malformée.' });
+      return;
+    }
+    if (e?.type === 'entity.too.large') {
+      res.status(413).json({ error: 'Charge utile trop volumineuse.' });
+      return;
+    }
+    console.error('[API Error]', e?.message || err);
+    const status = typeof e?.status === 'number' && e.status >= 400 && e.status < 600 ? e.status : 500;
+    res.status(status).json({
+      error: status >= 500 ? 'Erreur interne du serveur.' : e?.message || 'Requête invalide.',
+    });
   });
 
   if (process.env.NODE_ENV !== 'production') {
@@ -2226,7 +2646,15 @@ async function startServer() {
   }
 
   const preferredPort = Number(process.env.PORT) || 3000;
-  const host = process.platform === 'win32' ? undefined : '0.0.0.0';
+  // Bind to loopback by default on desktop/local runs.
+  // Cloud containers may explicitly set HOST=0.0.0.0 or KJL_ALLOW_REMOTE=1.
+  const host =
+    process.env.HOST ||
+    (process.env.KJL_LOCAL_ONLY === '1' || process.platform === 'win32'
+      ? '127.0.0.1'
+      : process.env.KJL_ALLOW_REMOTE === '1' || Boolean(process.env.K_SERVICE)
+        ? '0.0.0.0'
+        : '127.0.0.1');
 
   const listenOnPort = (port: number): Promise<number> =>
     new Promise((resolve, reject) => {
