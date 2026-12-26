@@ -157,7 +157,6 @@ namespace Kjl.AutoCadBridge
             doc.Database.ObjectAppended += OnDatabaseChanged;
             doc.Database.ObjectErased += OnDatabaseErased;
             doc.CommandEnded += OnCommandFinished;
-            doc.CommandCancelled += OnCommandFinished;
             _logger.Info($"Attached synchronization watchers to {doc.Name} ({docId}).");
         }
 
@@ -182,7 +181,6 @@ namespace Kjl.AutoCadBridge
                 try
                 {
                     _attachedDocument.CommandEnded -= OnCommandFinished;
-                    _attachedDocument.CommandCancelled -= OnCommandFinished;
                 }
                 catch
                 {
@@ -231,12 +229,10 @@ namespace Kjl.AutoCadBridge
         {
             if (!BridgeActive || _isSyncing || _suppressWatcherDepth > 0) return;
             if (!IsRelevantCadEntity(e.DBObject)) return;
-            if (!e.DBObject.ObjectId.IsNull)
+            if (e.DBObject.Database != _attachedDatabase || e.DBObject.ObjectId.IsNull) return;
+            lock (_dirtyLock)
             {
-                lock (_dirtyLock)
-                {
-                    _dirtyObjectIds.Add(e.DBObject.ObjectId);
-                }
+                _dirtyObjectIds.Add(e.DBObject.ObjectId);
             }
             ScheduleIncrementalSync();
         }
@@ -293,6 +289,7 @@ namespace Kjl.AutoCadBridge
             _debounceTimer = new System.Threading.Timer(_ =>
             {
                 if (!BridgeActive || _isSyncing) return;
+                bool needsWrite = _extractionFilter.WriteMissingUuidsToDictionary;
                 _ = _docManager.RunInAcadContextAsync(activeDoc =>
                 {
                     if (!BridgeActive || _isSyncing) return false;
@@ -316,8 +313,8 @@ namespace Kjl.AutoCadBridge
                         OnSyncEvent?.Invoke("plan:delta", delta);
                     }
                     return true;
-                });
-            }, null, 650, Timeout.Infinite);
+                }, timeoutMs: 15000, requireWriteLock: needsWrite);
+            }, null, 1200, Timeout.Infinite);
         }
 
         public PlanDocumentDto ExtractCurrentPlan()
@@ -517,7 +514,10 @@ namespace Kjl.AutoCadBridge
                         }
                     }
 
-                    tr.Commit();
+                    if (filter.WriteMissingUuidsToDictionary)
+                    {
+                        tr.Commit();
+                    }
                 }
 
                 delta.AddedZones.AddRange(addedZonesByUuid.Values);

@@ -120,7 +120,7 @@ Le code source C# complet se trouve dans `autocad-bridge/` (également télécha
 
 ### Déploiement automatique en 1 clic (recommandé — sans `NETLOAD` manuel)
 
-Le script `autocad-bridge/deploy-bridge.ps1` détecte automatiquement toutes vos versions d’AutoCAD (**2015, 2024, 2025, 2026, 2027**), compile les DLL correspondantes et installe le bundle officiel Autodesk dans `%APPDATA%\Autodesk\ApplicationPlugins\KjlAutoCadBridge.bundle\` :
+Le script `autocad-bridge/deploy-bridge.ps1` détecte automatiquement toutes vos versions d’AutoCAD (**2015, 2024, 2025, 2026, 2027**), compile les DLL correspondantes et installe le bundle officiel Autodesk dans `%APPDATA%\Autodesk\ApplicationPlugins\KjlsmartplanBridge.bundle\` :
 
 - **Depuis l’interface web** (lorsque `npm run dev` tourne en local sur Windows) : onglet **Bridge & Technique → Déployer dans AutoCAD (2015, 2024–2027)**.
 - **Ou depuis le terminal** (fermez AutoCAD avant pour éviter le verrouillage des DLL, ou ajoutez `-CloseAutoCAD`) :
@@ -149,7 +149,7 @@ dotnet build autocad-bridge/src/KjlAutoCadBridge.csproj -c Release -f net48 -p:A
 ```
 
 ### Connexion manuelle dans AutoCAD
-1. Si vous n’avez pas utilisé le déploiement automatique `.bundle`, tapez `NETLOAD` dans AutoCAD et sélectionnez `KjlAutoCadBridge.dll`.
+1. Si vous n’avez pas utilisé le déploiement automatique `.bundle`, tapez `NETLOAD` dans AutoCAD et sélectionnez `Kjlsmartplanbridge.dll`.
 2. Tapez **`STARTDASHBOARD`** dans la ligne de commande AutoCAD (inutile si déployé avec `AutoStart`).
 3. Dans **Bridge & Technique**, cliquez sur **Auto-détecter session AutoCAD** (ou collez le **Bearer Token** à côté de `http://127.0.0.1:5080`).
 

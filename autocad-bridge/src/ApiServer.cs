@@ -157,7 +157,7 @@ namespace Kjl.AutoCadBridge
             {
                 string dir = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "KjlPlanIntelligence");
+                    "KjlSmartPlanBridge");
                 Directory.CreateDirectory(dir);
                 string filePath = Path.Combine(dir, "bridge-session.json");
                 string dwgName = _docManager.ActiveDocument?.Name ?? "";
@@ -183,7 +183,7 @@ namespace Kjl.AutoCadBridge
             {
                 string filePath = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "KjlPlanIntelligence",
+                    "KjlSmartPlanBridge",
                     "bridge-session.json");
                 if (File.Exists(filePath))
                 {
@@ -263,7 +263,7 @@ namespace Kjl.AutoCadBridge
                     await WriteJsonAsync(res, 200, new
                     {
                         status = "ok",
-                        bridge = "KjlAutoCadBridge",
+                        bridge = "Kjlsmartplanbridge",
                         bridgeActive = _syncManager.BridgeActive,
                         activeDocument = _docManager.ActiveDocument?.Name,
                         safetyMode = _syncManager.SafetyMode.ToString()
@@ -315,7 +315,9 @@ namespace Kjl.AutoCadBridge
                         await WriteJsonAsync(res, 400, new { error = "Invalid extraction filter payload." });
                         return;
                     }
-                    var plan = await _docManager.RunInAcadContextAsync(_ => _syncManager.SetExtractionFilter(payload));
+                    var plan = await _docManager.RunInAcadContextAsync(
+                        _ => _syncManager.SetExtractionFilter(payload),
+                        requireWriteLock: payload.WriteMissingUuidsToDictionary);
                     await WriteJsonAsync(res, 200, new
                     {
                         filter = _syncManager.GetExtractionFilter(),
@@ -368,7 +370,8 @@ namespace Kjl.AutoCadBridge
 
                 if (req.HttpMethod == "POST" && path == "/api/sync")
                 {
-                    var plan = await _docManager.RunInAcadContextAsync(_ => _syncManager.TriggerFullSync("REST_API"));
+                    bool writeLock = _syncManager.GetExtractionFilter().WriteMissingUuidsToDictionary;
+                    var plan = await _docManager.RunInAcadContextAsync(_ => _syncManager.TriggerFullSync("REST_API"), requireWriteLock: writeLock);
                     await WriteJsonAsync(res, 200, plan);
                     return;
                 }
@@ -376,7 +379,7 @@ namespace Kjl.AutoCadBridge
                 if (req.HttpMethod == "POST" && path.StartsWith("/api/zoom/"))
                 {
                     string uuid = Uri.UnescapeDataString(path.Substring("/api/zoom/".Length));
-                    bool ok = await _docManager.RunInAcadContextAsync(_ => _docManager.ZoomToZone(uuid));
+                    bool ok = await _docManager.RunInAcadContextAsync(_ => _docManager.ZoomToZone(uuid), requireWriteLock: true);
                     await WriteJsonAsync(res, ok ? 200 : 404, new { ok, uuid, confirmedByAutoCAD = ok });
                     return;
                 }
@@ -384,7 +387,7 @@ namespace Kjl.AutoCadBridge
                 if (req.HttpMethod == "POST" && path.StartsWith("/api/select/"))
                 {
                     string uuid = Uri.UnescapeDataString(path.Substring("/api/select/".Length));
-                    bool ok = await _docManager.RunInAcadContextAsync(_ => _docManager.SelectEntityByUuidOrHandle(uuid));
+                    bool ok = await _docManager.RunInAcadContextAsync(_ => _docManager.SelectEntityByUuidOrHandle(uuid), requireWriteLock: true);
                     await WriteJsonAsync(res, ok ? 200 : 404, new { ok, uuid, confirmedByAutoCAD = ok });
                     return;
                 }
@@ -402,8 +405,9 @@ namespace Kjl.AutoCadBridge
                         return;
                     }
 
-                    var result = await _docManager.RunInAcadContextAsync(_ =>
-                        _syncManager.ApplyMetadataUpdate(uuid, payload.Metadata, payload.ExpectedRevision, payload.ForceOverwrite));
+                    var result = await _docManager.RunInAcadContextAsync(
+                        _ => _syncManager.ApplyMetadataUpdate(uuid, payload.Metadata, payload.ExpectedRevision, payload.ForceOverwrite),
+                        requireWriteLock: true);
 
                     if (result.StatusCode == 409)
                     {

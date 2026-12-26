@@ -16,6 +16,7 @@ import { SvgPlanViewer } from './components/SvgPlanViewer';
 import { TopToolbar, type WorkspaceTab } from './components/TopToolbar';
 import { VisualCustomizerModal } from './components/VisualCustomizerModal';
 import { ZoneInspectorPanel } from './components/ZoneInspectorPanel';
+import type { BulkLayerPatch } from './components/LayerManagerModal';
 import {
   bridgeApi,
   ConflictError,
@@ -39,6 +40,7 @@ import type {
 
 const OFFLINE_SNAPSHOT_KEY = 'kjl_autocad_offline_snapshot_v1';
 const LOCAL_PREFS_KEY = 'kjl_autocad_visual_prefs_v1';
+const LAYER_STATE_PREFIX = 'kjl_layer_states_v1_';
 
 const DEFAULT_PREFS: VisualPreferences = {
   language: 'fr',
@@ -74,10 +76,17 @@ export default function App() {
   const [localBridgeUrl, setLocalBridgeUrl] = useState('http://127.0.0.1:5080');
   const [localBridgeToken, setLocalBridgeToken] = useState('');
   const [wsConnected, setWsConnected] = useState(false);
+  const [wsStatus, setWsStatus] = useState<'connecting' | 'connected' | 'disconnected' | 'error'>('disconnected');
+  const [wsError, setWsError] = useState<string | null>(null);
+  const [workspaceSessionReady, setWorkspaceSessionReady] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
 
   // Filters & isolation
   const [hiddenLayers, setHiddenLayers] = useState<Set<string>>(() => new Set());
+  const [lockedLayers, setLockedLayers] = useState<Set<string>>(() => new Set());
+  const [frozenLayers, setFrozenLayers] = useState<Set<string>>(() => new Set());
+  const [layerColorOverrides, setLayerColorOverrides] = useState<Record<string, string>>({});
+  const [applyLayerColorToZones, setApplyLayerColorToZones] = useState(true);
   const [isolatedLotId, setIsolatedLotId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<ZoneStatus | 'ALL'>('ALL');
@@ -121,6 +130,70 @@ export default function App() {
     }
   }, [prefs]);
 
+  // Restore persisted CAD layer states (hidden, locked, frozen, global color overrides) per document
+  useEffect(() => {
+    const docId = plan.document.id;
+    try {
+      const raw = localStorage.getItem(`${LAYER_STATE_PREFIX}${docId}`);
+      if (raw) {
+        const saved = JSON.parse(raw) as {
+          hidden?: string[];
+          locked?: string[];
+          frozen?: string[];
+          colorOverrides?: Record<string, string>;
+          applyColorToZones?: boolean;
+        };
+        setHiddenLayers(new Set(saved.hidden ?? []));
+        setLockedLayers(new Set(saved.locked ?? []));
+        setFrozenLayers(new Set(saved.frozen ?? []));
+        setLayerColorOverrides(saved.colorOverrides ?? {});
+        setApplyLayerColorToZones(saved.applyColorToZones ?? true);
+        return;
+      }
+    } catch {
+      // ignore corrupted storage entry
+    }
+    const defaultHidden = new Set<string>();
+    const defaultLocked = new Set<string>();
+    const defaultFrozen = new Set<string>();
+    for (const l of plan.layers) {
+      if (!l.visible) defaultHidden.add(l.name);
+      if (l.locked) defaultLocked.add(l.name);
+      if (l.frozen) defaultFrozen.add(l.name);
+    }
+    setHiddenLayers(defaultHidden);
+    setLockedLayers(defaultLocked);
+    setFrozenLayers(defaultFrozen);
+    setLayerColorOverrides({});
+    setApplyLayerColorToZones(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [plan.document.id]);
+
+  // Persist layer states whenever they change
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        `${LAYER_STATE_PREFIX}${plan.document.id}`,
+        JSON.stringify({
+          hidden: Array.from(hiddenLayers),
+          locked: Array.from(lockedLayers),
+          frozen: Array.from(frozenLayers),
+          colorOverrides: layerColorOverrides,
+          applyColorToZones: applyLayerColorToZones,
+        })
+      );
+    } catch {
+      // ignore quota errors
+    }
+  }, [
+    plan.document.id,
+    hiddenLayers,
+    lockedLayers,
+    frozenLayers,
+    layerColorOverrides,
+    applyLayerColorToZones,
+  ]);
+
   const handleUpdatePrefs = async (patch: Partial<VisualPreferences>) => {
     setPrefs((prev) => ({ ...prev, ...patch }));
     if (bridgeMode === 'workspace') {
@@ -132,17 +205,65 @@ export default function App() {
     }
   };
 
-  const connectWebSocket = useCallback((wsUrl: string) => {
-    if (wsRef.current) {
-      wsRef.current.close();
-      wsRef.current = null;
+  const disconnectWebSocket = useCallback(() => {
+    const existing = wsRef.current;
+    wsRef.current = null;
+    if (existing) {
+      existing.onopen = null;
+      existing.onclose = null;
+      existing.onerror = null;
+      existing.onmessage = null;
+      try {
+        existing.close(1000, 'Client closed');
+      } catch {
+        // ignore close errors
+      }
     }
-    const ws = new WebSocket(wsUrl);
+    setWsConnected(false);
+    setWsStatus('disconnected');
+    setWsError(null);
+  }, []);
+
+  const connectWebSocket = useCallback((wsUrl: string) => {
+    disconnectWebSocket();
+    setWsStatus('connecting');
+    setWsError(null);
+
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch (err) {
+      setWsConnected(false);
+      setWsStatus('error');
+      setWsError((err as Error).message || 'WebSocket initialization failed.');
+      return;
+    }
+
     wsRef.current = ws;
 
-    ws.onopen = () => setWsConnected(true);
-    ws.onclose = () => setWsConnected(false);
-    ws.onerror = () => setWsConnected(false);
+    ws.onopen = () => {
+      if (wsRef.current !== ws) return;
+      setWsConnected(true);
+      setWsStatus('connected');
+      setWsError(null);
+    };
+    ws.onclose = (event) => {
+      if (wsRef.current !== ws) return;
+      wsRef.current = null;
+      setWsConnected(false);
+      if (event.wasClean && event.code === 1000) {
+        setWsStatus('disconnected');
+      } else {
+        setWsStatus('error');
+        setWsError(`WebSocket closed (code ${event.code || 'unknown'}).`);
+      }
+    };
+    ws.onerror = () => {
+      if (wsRef.current !== ws) return;
+      setWsConnected(false);
+      setWsStatus('error');
+      setWsError('WebSocket connection error.');
+    };
 
     ws.onmessage = (event) => {
       try {
@@ -257,9 +378,10 @@ export default function App() {
     };
   }, []);
 
-  const initWorkspaceBridge = useCallback(async () => {
+  const initWorkspaceBridge = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
     try {
       const session = await bridgeApi.bootstrapWorkspaceSession();
+      setWorkspaceSessionReady(true);
       setSafetyMode(session.safetyMode);
       if (session.preferences) {
         setPrefs((prev) => ({ ...prev, ...session.preferences }));
@@ -276,33 +398,62 @@ export default function App() {
 
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       connectWebSocket(`${proto}//${window.location.host}/ws?token=${encodeURIComponent(session.token)}`);
-    } catch {
+      return { ok: true };
+    } catch (err) {
+      const msg = (err as Error).message || 'Workspace bridge unavailable.';
+      disconnectWebSocket();
+      setWorkspaceSessionReady(false);
       setBridgeMode('offline');
+      setWsStatus('error');
+      setWsError(msg);
+      return { ok: false, error: msg };
     }
-  }, [connectWebSocket]);
+  }, [connectWebSocket, disconnectWebSocket]);
 
   useEffect(() => {
     initWorkspaceBridge();
     return () => {
-      wsRef.current?.close();
+      disconnectWebSocket();
     };
-  }, [initWorkspaceBridge]);
+  }, [initWorkspaceBridge, disconnectWebSocket]);
 
-  const handleConnectLocalBridge = async (url: string, token: string) => {
-    const cleanUrl = url.replace(/\/$/, '');
-    setLocalBridgeUrl(cleanUrl);
-    setLocalBridgeToken(token);
-    bridgeApi.setConfig({ mode: 'local-autocad', baseUrl: cleanUrl, token });
-    setBridgeMode('local-autocad');
+  const handleConnectLocalBridge = async (
+    url: string,
+    token: string
+  ): Promise<{ ok: boolean; error?: string; activeDocument?: string }> => {
+    const cleanUrl = url.trim().replace(/\/+$/, '');
+    const cleanToken = token.trim();
+    if (!cleanUrl) {
+      return { ok: false, error: 'URL du Bridge requise (ex: http://127.0.0.1:5080).' };
+    }
+
+    const probe = await bridgeApi.probeLocalBridgeHealth(cleanUrl, cleanToken || undefined, 3000);
+    if (!probe.ok) {
+      return { ok: false, error: probe.error || 'Bridge AutoCAD injoignable.' };
+    }
+
+    const prevConfig = bridgeApi.getConfig();
+    bridgeApi.setConfig({ mode: 'local-autocad', baseUrl: cleanUrl, token: cleanToken });
 
     try {
       const activePlan = await bridgeApi.getPlan();
+      setLocalBridgeUrl(cleanUrl);
+      setLocalBridgeToken(cleanToken);
+      setBridgeMode('local-autocad');
       setPlan(activePlan);
+      if (probe.safetyMode) {
+        setSafetyMode(probe.safetyMode);
+      }
       setSelectedIds(new Set());
       const wsBase = cleanUrl.replace(/^http/i, 'ws');
-      connectWebSocket(`${wsBase}/ws?token=${encodeURIComponent(token)}`);
+      connectWebSocket(`${wsBase}/ws?token=${encodeURIComponent(cleanToken)}`);
+      setSaveFeedback(null);
+      return { ok: true, activeDocument: activePlan.document.name };
     } catch (err) {
-      setSaveFeedback(`Local AutoCAD Bridge error: ${(err as Error).message}`);
+      bridgeApi.setConfig(prevConfig);
+      const message = (err as Error).message || 'Failed to load plan from local AutoCAD Bridge.';
+      setSaveFeedback(`Local AutoCAD Bridge error: ${message}`);
+      return { ok: false, error: message };
     }
   };
 
@@ -367,20 +518,27 @@ export default function App() {
     setSafetyMode(mode);
   };
 
-  const handleSelectZone = useCallback((uuid: string | null, multi: boolean) => {
-    setSaveFeedback(null);
-    if (!uuid) {
-      setSelectedIds(new Set());
-      return;
-    }
-    setSelectedIds((prev) => {
-      if (!multi) return new Set([uuid]);
-      const next = new Set(prev);
-      if (next.has(uuid)) next.delete(uuid);
-      else next.add(uuid);
-      return next;
-    });
-  }, []);
+  const handleSelectZone = useCallback(
+    (uuid: string | null, multi: boolean) => {
+      setSaveFeedback(null);
+      if (!uuid) {
+        setSelectedIds(new Set());
+        return;
+      }
+      const target = plan.zones.find((z) => z.uuid === uuid);
+      if (target && (lockedLayers.has(target.layer) || frozenLayers.has(target.layer))) {
+        return;
+      }
+      setSelectedIds((prev) => {
+        if (!multi) return new Set([uuid]);
+        const next = new Set(prev);
+        if (next.has(uuid)) next.delete(uuid);
+        else next.add(uuid);
+        return next;
+      });
+    },
+    [plan.zones, lockedLayers, frozenLayers]
+  );
 
   const handleFocusZoneOnPlan = useCallback((uuid: string) => {
     setSelectedIds(new Set([uuid]));
@@ -388,13 +546,89 @@ export default function App() {
     setFocusZoneTrigger({ uuid, nonce: Date.now() });
   }, []);
 
-  const handleSelectMultipleZones = useCallback((uuids: string[], additive: boolean) => {
-    setSelectedIds((prev) => {
-      if (!additive) return new Set(uuids);
-      const next = new Set(prev);
-      for (const id of uuids) next.add(id);
-      return next;
-    });
+  const handleSelectMultipleZones = useCallback(
+    (uuids: string[], additive: boolean) => {
+      const selectable = uuids.filter((id) => {
+        const z = plan.zones.find((item) => item.uuid === id);
+        return z ? !lockedLayers.has(z.layer) && !frozenLayers.has(z.layer) : false;
+      });
+      setSelectedIds((prev) => {
+        if (!additive) return new Set(selectable);
+        const next = new Set(prev);
+        for (const id of selectable) next.add(id);
+        return next;
+      });
+    },
+    [plan.zones, lockedLayers, frozenLayers]
+  );
+
+  const handleApplyLayerPatch = useCallback(
+    (layerNames: string[], patch: BulkLayerPatch) => {
+      if (layerNames.length === 0) return;
+      if (patch.hidden !== undefined) {
+        setHiddenLayers((prev) => {
+          const next = new Set(prev);
+          for (const name of layerNames) {
+            if (patch.hidden) next.add(name);
+            else next.delete(name);
+          }
+          return next;
+        });
+      }
+      if (patch.locked !== undefined) {
+        setLockedLayers((prev) => {
+          const next = new Set(prev);
+          for (const name of layerNames) {
+            if (patch.locked) next.add(name);
+            else next.delete(name);
+          }
+          return next;
+        });
+      }
+      if (patch.frozen !== undefined) {
+        setFrozenLayers((prev) => {
+          const next = new Set(prev);
+          for (const name of layerNames) {
+            if (patch.frozen) next.add(name);
+            else next.delete(name);
+          }
+          return next;
+        });
+        if (patch.frozen) {
+          const frozenSet = new Set(layerNames);
+          setSelectedIds((prev) => {
+            let changed = false;
+            const next = new Set<string>();
+            prev.forEach((id) => {
+              const z = plan.zones.find((item) => item.uuid === id);
+              if (z && frozenSet.has(z.layer)) changed = true;
+              else next.add(id);
+            });
+            return changed ? next : prev;
+          });
+        }
+      }
+      if (patch.colorOverride !== undefined) {
+        const nextColor = patch.colorOverride;
+        setLayerColorOverrides((prev) => {
+          const next = { ...prev };
+          for (const name of layerNames) {
+            if (nextColor === null) delete next[name];
+            else next[name] = nextColor;
+          }
+          return next;
+        });
+      }
+    },
+    [plan.zones]
+  );
+
+  const handleResetAllLayers = useCallback(() => {
+    setHiddenLayers(new Set());
+    setLockedLayers(new Set());
+    setFrozenLayers(new Set());
+    setLayerColorOverrides({});
+    setApplyLayerColorToZones(true);
   }, []);
 
   const handleFocusLotOnPlan = useCallback(
@@ -661,7 +895,7 @@ export default function App() {
   const filteredZones = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return plan.zones.filter((z) => {
-      if (hiddenLayers.has(z.layer)) return false;
+      if (hiddenLayers.has(z.layer) || frozenLayers.has(z.layer)) return false;
       const lotKey = z.metadata.lotId || 'lot-unassigned';
       if (isolatedLotId && lotKey !== isolatedLotId) return false;
       if (hiddenLotIds.has(lotKey)) return false;
@@ -685,6 +919,7 @@ export default function App() {
   }, [
     plan.zones,
     hiddenLayers,
+    frozenLayers,
     isolatedLotId,
     hiddenLotIds,
     statusFilter,
@@ -752,6 +987,11 @@ export default function App() {
             layers={plan.layers}
             lots={plan.lots ?? []}
             hiddenLayers={hiddenLayers}
+            lockedLayers={lockedLayers}
+            frozenLayers={frozenLayers}
+            layerColorOverrides={layerColorOverrides}
+            applyLayerColorToZones={applyLayerColorToZones}
+            onToggleApplyColorToZones={setApplyLayerColorToZones}
             onToggleLayer={(name) =>
               setHiddenLayers((prev) => {
                 const next = new Set(prev);
@@ -764,6 +1004,8 @@ export default function App() {
               if (visible) setHiddenLayers(new Set());
               else setHiddenLayers(new Set(plan.layers.map((l) => l.name)));
             }}
+            onApplyLayerPatch={handleApplyLayerPatch}
+            onResetAllLayers={handleResetAllLayers}
             isolatedLotId={isolatedLotId}
             onIsolateLot={setIsolatedLotId}
             onToggleLotVisible={handleToggleLotVisible}
@@ -794,6 +1036,10 @@ export default function App() {
             plan={plan}
             visibleZones={filteredZones}
             hiddenLayers={hiddenLayers}
+            lockedLayers={lockedLayers}
+            frozenLayers={frozenLayers}
+            layerColorOverrides={layerColorOverrides}
+            applyLayerColorToZones={applyLayerColorToZones}
             selectedIds={selectedIds}
             hoveredId={hoveredId}
             onHoverZone={setHoveredId}
@@ -905,13 +1151,17 @@ export default function App() {
           prefs={prefs}
           plan={plan}
           bridgeMode={bridgeMode}
+          wsStatus={wsStatus}
+          wsError={wsError}
+          workspaceSessionReady={workspaceSessionReady}
           localBridgeUrl={localBridgeUrl}
           localBridgeToken={localBridgeToken}
           onConnectLocalBridge={handleConnectLocalBridge}
           onUseWorkspaceBridge={initWorkspaceBridge}
           onToggleOfflineMode={() => {
             setBridgeMode('offline');
-            wsRef.current?.close();
+            bridgeApi.setConfig({ mode: 'offline', baseUrl: '', token: '' });
+            disconnectWebSocket();
           }}
           onSaveOfflineSnapshot={handleSaveOfflineSnapshot}
           onLoadOfflineSnapshot={handleLoadOfflineSnapshot}

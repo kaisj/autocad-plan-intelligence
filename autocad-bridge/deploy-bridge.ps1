@@ -11,10 +11,11 @@ $EnableAutoStart = if ($NoAutoStart) { $false } elseif ($AutoStart) { $true } el
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Csproj = Join-Path $ScriptDir "src\KjlAutoCadBridge.csproj"
-$BundleName = "KjlAutoCadBridge.bundle"
+$BundleName = "KjlsmartplanBridge.bundle"
 $PluginsRoot = Join-Path $env:APPDATA "Autodesk\ApplicationPlugins"
 $BundleDir = Join-Path $PluginsRoot $BundleName
 $ContentsDir = Join-Path $BundleDir "Contents"
+$LegacyBundleDir = Join-Path $PluginsRoot "KjlAutoCadBridge.bundle"
 
 if ($CloseAutoCAD) {
     $runningAcad = Get-Process -Name "acad" -ErrorAction SilentlyContinue
@@ -161,24 +162,24 @@ foreach ($t in $Targets) {
     }
 
     $targetContentDir = Join-Path $ContentsDir $t.Year
-    $targetDll = Join-Path $targetContentDir "KjlAutoCadBridge.dll"
+    $targetDll = Join-Path $targetContentDir "Kjlsmartplanbridge.dll"
 
     if (Test-FileLocked $targetDll) {
         Write-Host "[LOCKED] AutoCAD $($t.Year) est ouvert et verrouille $targetDll. Fermez AutoCAD $($t.Year) (ou relancez avec -CloseAutoCAD)." -ForegroundColor Yellow
         $LockedVersions += $t.Year
         # Keep existing component entry in PackageContents.xml so AutoCAD keeps working
-        $moduleRelPath = "./Contents/$($t.Year)/KjlAutoCadBridge.dll"
+        $moduleRelPath = "./Contents/$($t.Year)/Kjlsmartplanbridge.dll"
         $ComponentsXml += @"
-  <Components Description="KJL AutoCAD Bridge ($($t.Year))">
+  <Components Description="KJL SmartPlan AutoCAD Bridge ($($t.Year))">
     <RuntimeRequirements OS="Win64" Platform="AutoCAD*" SeriesMin="$($t.SeriesMin)" SeriesMax="$($t.SeriesMax)" />
     <ComponentEntry
-      AppName="KjlAutoCadBridge"
+      AppName="Kjlsmartplan"
       Version="1.0.0"
       ModuleName="$moduleRelPath"
       AppDescription="KJL AutoCAD Native Plan Intelligence Bridge"
       LoadOnAutoCADStartup="True"
       LoadOnCommandInvocation="True">
-      <Commands GroupName="KJL_PLAN_INTELLIGENCE">
+      <Commands GroupName="KJL_SMARTPLAN_BRIDGE">
         <Command Local="STARTDASHBOARD" Global="STARTDASHBOARD" />
         <Command Local="STOPDASHBOARD" Global="STOPDASHBOARD" />
         <Command Local="SYNCDASHBOARD" Global="SYNCDASHBOARD" />
@@ -244,18 +245,18 @@ foreach ($t in $Targets) {
     }
 
     $BuiltVersions += "$($t.Year) ($succeededFramework)"
-    $moduleRelPath = "./Contents/$($t.Year)/KjlAutoCadBridge.dll"
+    $moduleRelPath = "./Contents/$($t.Year)/Kjlsmartplanbridge.dll"
     $ComponentsXml += @"
-  <Components Description="KJL AutoCAD Bridge ($($t.Year))">
+  <Components Description="KJL SmartPlan AutoCAD Bridge ($($t.Year))">
     <RuntimeRequirements OS="Win64" Platform="AutoCAD*" SeriesMin="$($t.SeriesMin)" SeriesMax="$($t.SeriesMax)" />
     <ComponentEntry
-      AppName="KjlAutoCadBridge"
+      AppName="Kjlsmartplan"
       Version="1.0.0"
       ModuleName="$moduleRelPath"
       AppDescription="KJL AutoCAD Native Plan Intelligence Bridge"
       LoadOnAutoCADStartup="True"
       LoadOnCommandInvocation="True">
-      <Commands GroupName="KJL_PLAN_INTELLIGENCE">
+      <Commands GroupName="KJL_SMARTPLAN_BRIDGE">
         <Command Local="STARTDASHBOARD" Global="STARTDASHBOARD" />
         <Command Local="STOPDASHBOARD" Global="STOPDASHBOARD" />
         <Command Local="SYNCDASHBOARD" Global="SYNCDASHBOARD" />
@@ -292,8 +293,8 @@ $PackageXml = @"
   Author="KJL Plan Intelligence"
   AppNameSpace="appstore.exchange.autodesk.com"
   OnlineDocumentation="http://localhost:3000"
-  ProductCode="{8A4C4E91-9B6B-4E2A-9D84-6C8F4B1E72A0}"
-  UpgradeCode="{F2E3C982-4A11-48F7-9C3A-1D6B9E4A0055}">
+  ProductCode="{B7C91F42-3D58-4A6E-91E4-72F0C8D1A3B9}"
+  UpgradeCode="{C4E82A19-6F20-4B73-8D51-9E3A4B7C2D11}">
   <CompanyDetails Name="KJL Tools" Url="http://localhost:3000" Email="support@kjl-tools.local" />
   <RuntimeRequirements OS="Win64" Platform="AutoCAD*" SeriesMin="R20.0" SeriesMax="R26.9" />
 $($ComponentsXml -join "`n")
@@ -311,6 +312,9 @@ Write-Host "============================================================" -Foreg
 Write-Host "Deploiement automatique termine !" -ForegroundColor Green
 Write-Host "Bundle installe : $BundleDir" -ForegroundColor White
 Write-Host "Profils AutoCAD TRUSTEDPATHS mis a jour : $trustedProfiles" -ForegroundColor White
+if (Test-Path $LegacyBundleDir) {
+    Write-Host "[WARN] Ancien bundle detecte : $LegacyBundleDir (supprimez-le pour eviter tout conflit avec $BundleName)." -ForegroundColor Yellow
+}
 if ($BuiltVersions.Count -gt 0) {
     Write-Host "Versions mises a jour : $($BuiltVersions -join ', ')" -ForegroundColor White
 }

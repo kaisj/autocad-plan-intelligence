@@ -45,7 +45,7 @@ Ouvrir `http://localhost:3000` (bascule automatique sur le port libre suivant si
 npm run bridge:deploy
 ```
 
-Le script `autocad-bridge/deploy-bridge.ps1` détecte les installations AutoCAD présentes, compile `KjlAutoCadBridge.dll` pour chaque version et installe le bundle dans `%APPDATA%\Autodesk\ApplicationPlugins\KjlAutoCadBridge.bundle\`.
+Le script `autocad-bridge/deploy-bridge.ps1` détecte les installations AutoCAD présentes, compile `Kjlsmartplanbridge.dll` pour chaque version et installe le bundle dans `%APPDATA%\Autodesk\ApplicationPlugins\KjlsmartplanBridge.bundle\`.
 
 Commandes AutoCAD disponibles : `STARTDASHBOARD`, `STOPDASHBOARD`, `SYNCDASHBOARD`, `SELECTZONE`, `SHOWZONE`, `EXPORTPLANJSON`, `EXPORTSELECTEDJSON`, `VALIDATEDASH`, `DASHSTATUS`.
 

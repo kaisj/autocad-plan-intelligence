@@ -42,6 +42,10 @@ interface SvgPlanViewerProps {
   plan: PlanDocument;
   visibleZones: ZoneEntity[];
   hiddenLayers: Set<string>;
+  lockedLayers?: Set<string>;
+  frozenLayers?: Set<string>;
+  layerColorOverrides?: Record<string, string>;
+  applyLayerColorToZones?: boolean;
   selectedIds: Set<string>;
   hoveredId: string | null;
   onHoverZone: (uuid: string | null) => void;
@@ -118,6 +122,7 @@ interface BackgroundLayerProps {
   backgroundOpacity: number;
   darkMode: boolean;
   strokeScale: number;
+  layerColorOverrides?: Record<string, string>;
 }
 
 const VirtualizedBackgroundLayer = React.memo(function VirtualizedBackgroundLayer({
@@ -125,53 +130,61 @@ const VirtualizedBackgroundLayer = React.memo(function VirtualizedBackgroundLaye
   backgroundOpacity,
   darkMode,
   strokeScale,
+  layerColorOverrides,
 }: BackgroundLayerProps) {
   return (
     <g opacity={backgroundOpacity} pointerEvents="none">
-      {entities.map((bg) => (
-        <g key={bg.id}>
-          {bg.d && (
-            <path
-              d={bg.d}
-              fill={bg.fill ?? 'none'}
-              stroke={darkMode && bg.stroke === '#0F172A' ? '#CBD5E1' : bg.stroke}
-              strokeWidth={Math.max(bg.strokeWidth, strokeScale * 0.65)}
-              strokeDasharray={bg.dashArray}
-              opacity={bg.opacity ?? 1}
-            />
-          )}
-          {bg.label && bg.labelPosition && bg.labelVariant === 'callout' && (
-            <g transform={`translate(${bg.labelPosition.x}, ${-bg.labelPosition.y})`}>
-              <circle
-                r={Math.max(3.2, strokeScale * 6)}
-                fill={bg.labelColor ?? '#64748B'}
-                stroke="#FFFFFF"
-                strokeWidth={strokeScale * 0.8}
+      {entities.map((bg) => {
+        const overrideColor = layerColorOverrides?.[bg.layer];
+        const effectiveStroke =
+          overrideColor || (darkMode && bg.stroke === '#0F172A' ? '#CBD5E1' : bg.stroke);
+        const effectiveFill =
+          bg.fill && bg.fill !== 'none' ? overrideColor || bg.fill : 'none';
+        const effectiveLabelColor = overrideColor || bg.labelColor;
+        return (
+          <g key={bg.id}>
+            {bg.d && (
+              <path
+                d={bg.d}
+                fill={effectiveFill}
+                stroke={effectiveStroke}
+                strokeWidth={Math.max(bg.strokeWidth, strokeScale * 0.65)}
+                strokeDasharray={bg.dashArray}
+                opacity={bg.opacity ?? 1}
               />
-              <text
-                textAnchor="middle"
-                dominantBaseline="central"
-                fill="#FFFFFF"
-                fontSize={Math.max(2.6, strokeScale * 4.8)}
-                fontWeight="700"
-                fontFamily="var(--font-sans)"
-              >
-                {bg.label}
-              </text>
-            </g>
-          )}
-          {bg.label &&
-            bg.labelPosition &&
-            (bg.labelVariant === 'badge-left' || bg.labelVariant === 'badge-right') && (
+            )}
+            {bg.label && bg.labelPosition && bg.labelVariant === 'callout' && (
               <g transform={`translate(${bg.labelPosition.x}, ${-bg.labelPosition.y})`}>
-                <rect
-                  x={-16}
-                  y={-2.8}
-                  width={32}
-                  height={5.6}
-                  rx={1.2}
-                  fill={bg.labelColor ?? '#0284C7'}
+                <circle
+                  r={Math.max(3.2, strokeScale * 6)}
+                  fill={effectiveLabelColor ?? '#64748B'}
+                  stroke="#FFFFFF"
+                  strokeWidth={strokeScale * 0.8}
                 />
+                <text
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                  fill="#FFFFFF"
+                  fontSize={Math.max(2.6, strokeScale * 4.8)}
+                  fontWeight="700"
+                  fontFamily="var(--font-sans)"
+                >
+                  {bg.label}
+                </text>
+              </g>
+            )}
+            {bg.label &&
+              bg.labelPosition &&
+              (bg.labelVariant === 'badge-left' || bg.labelVariant === 'badge-right') && (
+                <g transform={`translate(${bg.labelPosition.x}, ${-bg.labelPosition.y})`}>
+                  <rect
+                    x={-16}
+                    y={-2.8}
+                    width={32}
+                    height={5.6}
+                    rx={1.2}
+                    fill={effectiveLabelColor ?? '#0284C7'}
+                  />
                 <text
                   textAnchor="middle"
                   dominantBaseline="central"
@@ -182,10 +195,11 @@ const VirtualizedBackgroundLayer = React.memo(function VirtualizedBackgroundLaye
                 >
                   {bg.label}
                 </text>
-              </g>
-            )}
-        </g>
-      ))}
+                </g>
+              )}
+          </g>
+        );
+      })}
     </g>
   );
 });
@@ -193,6 +207,7 @@ const VirtualizedBackgroundLayer = React.memo(function VirtualizedBackgroundLaye
 interface ZoneLayerProps {
   zones: ZoneEntity[];
   zoneStyles: Map<string, ZoneStyleEntry>;
+  lockedLayers?: Set<string>;
   selectedIds: Set<string>;
   hoveredId: string | null;
   deltaHighlights?: DeltaHighlightMap;
@@ -210,6 +225,7 @@ interface ZoneLayerProps {
 const VirtualizedZoneLayer = React.memo(function VirtualizedZoneLayer({
   zones,
   zoneStyles,
+  lockedLayers,
   selectedIds,
   hoveredId,
   deltaHighlights,
@@ -230,8 +246,9 @@ const VirtualizedZoneLayer = React.memo(function VirtualizedZoneLayer({
   return (
     <g>
       {zones.map((zone) => {
+        const isLocked = lockedLayers?.has(zone.layer) ?? false;
         const isSelected = selectedIds.has(zone.uuid);
-        const isHovered = hoveredId === zone.uuid;
+        const isHovered = !isLocked && hoveredId === zone.uuid;
         const deltaKind = showDeltaOverlay ? deltaHighlights?.[zone.uuid] : undefined;
         const style = zoneStyles.get(zone.uuid);
         const hasAnomaly =
@@ -261,14 +278,26 @@ const VirtualizedZoneLayer = React.memo(function VirtualizedZoneLayer({
               d={zone.geometry.d}
               fillRule={zone.geometry.fillRule}
               fill={style?.fillHex ?? '#94A3B8'}
-              fillOpacity={isSelected ? 0.85 : isHovered ? 0.78 : deltaKind ? 0.82 : 0.65}
+              fillOpacity={
+                isLocked
+                  ? 0.42
+                  : isSelected
+                    ? 0.85
+                    : isHovered
+                      ? 0.78
+                      : deltaKind
+                        ? 0.82
+                        : 0.65
+              }
               stroke={strokeHex}
               strokeDasharray={
                 hasAnomaly && !isSelected && !deltaKind
                   ? `${strokeScale * 2} ${strokeScale}`
                   : deltaKind === 'added'
                     ? `${strokeScale * 2.5} ${strokeScale * 1.1}`
-                    : undefined
+                    : isLocked
+                      ? `${strokeScale * 1.6} ${strokeScale * 1.2}`
+                      : undefined
               }
               strokeWidth={
                 isSelected
@@ -281,10 +310,11 @@ const VirtualizedZoneLayer = React.memo(function VirtualizedZoneLayer({
                         ? strokeScale * 1.25
                         : strokeScale * 0.7
               }
-              className={pathClass}
-              onMouseEnter={() => onHoverZone(zone.uuid)}
-              onMouseLeave={() => onHoverZone(null)}
-              onClick={(e) => onZoneClick(zone.uuid, e)}
+              pointerEvents={isLocked ? 'none' : undefined}
+              className={isLocked ? 'cursor-default' : pathClass}
+              onMouseEnter={isLocked ? undefined : () => onHoverZone(zone.uuid)}
+              onMouseLeave={isLocked ? undefined : () => onHoverZone(null)}
+              onClick={isLocked ? undefined : (e) => onZoneClick(zone.uuid, e)}
             />
             {deltaKind && (
               <circle
@@ -458,6 +488,10 @@ export function SvgPlanViewer({
   plan,
   visibleZones,
   hiddenLayers,
+  lockedLayers,
+  frozenLayers,
+  layerColorOverrides,
+  applyLayerColorToZones = true,
   selectedIds,
   hoveredId,
   onHoverZone,
@@ -781,28 +815,61 @@ export function SvgPlanViewer({
   );
 
   const legendEntries = useMemo(
-    () => buildDynamicLegend(visibleZones, prefs.symbologyMode, plan, prefs, darkMode),
-    [visibleZones, prefs, plan, darkMode]
+    () =>
+      buildDynamicLegend(
+        visibleZones,
+        prefs.symbologyMode,
+        plan,
+        prefs,
+        darkMode,
+        layerColorOverrides,
+        applyLayerColorToZones
+      ),
+    [visibleZones, prefs, plan, darkMode, layerColorOverrides, applyLayerColorToZones]
   );
 
   const displayedZones = useMemo(() => {
     if (hiddenLegendKeys.size === 0) return visibleZones;
     return visibleZones.filter((z) => {
-      const style = resolveZoneVisualStyle(z, prefs.symbologyMode, plan, prefs, darkMode);
+      const style = resolveZoneVisualStyle(
+        z,
+        prefs.symbologyMode,
+        plan,
+        prefs,
+        darkMode,
+        layerColorOverrides,
+        applyLayerColorToZones
+      );
       return !hiddenLegendKeys.has(style.key);
     });
-  }, [visibleZones, hiddenLegendKeys, prefs, plan, darkMode]);
+  }, [
+    visibleZones,
+    hiddenLegendKeys,
+    prefs,
+    plan,
+    darkMode,
+    layerColorOverrides,
+    applyLayerColorToZones,
+  ]);
 
   // Precomputed O(1) style & entity lookup caches
   const zoneStyles = useMemo(() => {
     const map = new Map<string, ZoneStyleEntry>();
     for (let i = 0; i < displayedZones.length; i++) {
       const z = displayedZones[i];
-      const st = resolveZoneVisualStyle(z, prefs.symbologyMode, plan, prefs, darkMode);
+      const st = resolveZoneVisualStyle(
+        z,
+        prefs.symbologyMode,
+        plan,
+        prefs,
+        darkMode,
+        layerColorOverrides,
+        applyLayerColorToZones
+      );
       map.set(z.uuid, { key: st.key, fillHex: st.fillHex, strokeHex: st.strokeHex });
     }
     return map;
-  }, [displayedZones, prefs, plan, darkMode]);
+  }, [displayedZones, prefs, plan, darkMode, layerColorOverrides, applyLayerColorToZones]);
 
   const zoneById = useMemo(() => {
     const map = new Map<string, ZoneEntity>();
@@ -826,8 +893,11 @@ export function SvgPlanViewer({
 
   // Filter visible background entities once per layer change, then index via STR R-tree
   const visibleBackgrounds = useMemo(
-    () => plan.backgroundEntities.filter((b) => !hiddenLayers.has(b.layer)),
-    [plan.backgroundEntities, hiddenLayers]
+    () =>
+      plan.backgroundEntities.filter(
+        (b) => !hiddenLayers.has(b.layer) && !(frozenLayers?.has(b.layer) ?? false)
+      ),
+    [plan.backgroundEntities, hiddenLayers, frozenLayers]
   );
 
   // Cache parsed SVG path bounds across layer toggles for the active document
@@ -1072,6 +1142,7 @@ export function SvgPlanViewer({
         const candidates = zoneSpatialIndex.query(minX, -maxY, maxX, -minY);
         const matched = candidates
           .filter((z) => {
+            if (lockedLayers?.has(z.layer) || frozenLayers?.has(z.layer)) return false;
             const b = z.boundingBox;
             const intersects = b.maxX >= minX && b.minX <= maxX && b.maxY >= minY && b.minY <= maxY;
             const centroidIn =
@@ -1452,12 +1523,14 @@ export function SvgPlanViewer({
           backgroundOpacity={backgroundOpacity}
           darkMode={darkMode}
           strokeScale={strokeScale}
+          layerColorOverrides={layerColorOverrides}
         />
 
         {/* Extracted Engineering Zones (Spatially culled + LOD labels + Memoized) */}
         <VirtualizedZoneLayer
           zones={virtualizedZones}
           zoneStyles={zoneStyles}
+          lockedLayers={lockedLayers}
           selectedIds={selectedIds}
           hoveredId={hoveredId}
           deltaHighlights={deltaHighlights}

@@ -8,6 +8,7 @@ import {
   Layers,
   Play,
   Printer,
+  RefreshCw,
   Rocket,
   Trash2,
   Upload,
@@ -35,10 +36,16 @@ interface BridgeAndValidationViewProps {
   prefs: VisualPreferences;
   plan: PlanDocument;
   bridgeMode: 'workspace' | 'local-autocad' | 'offline';
+  wsStatus: 'connecting' | 'connected' | 'disconnected' | 'error';
+  wsError: string | null;
+  workspaceSessionReady: boolean;
   localBridgeUrl: string;
   localBridgeToken: string;
-  onConnectLocalBridge: (url: string, token: string) => void;
-  onUseWorkspaceBridge: () => void;
+  onConnectLocalBridge: (
+    url: string,
+    token: string
+  ) => Promise<{ ok: boolean; error?: string; activeDocument?: string }>;
+  onUseWorkspaceBridge: () => Promise<{ ok: boolean; error?: string }>;
   onToggleOfflineMode: () => void;
   onSaveOfflineSnapshot: () => void;
   onLoadOfflineSnapshot: () => void;
@@ -72,6 +79,9 @@ export function BridgeAndValidationView({
   prefs,
   plan,
   bridgeMode,
+  wsStatus,
+  wsError,
+  workspaceSessionReady,
   localBridgeUrl,
   localBridgeToken,
   onConnectLocalBridge,
@@ -119,6 +129,13 @@ export function BridgeAndValidationView({
   const [deployingBridge, setDeployingBridge] = useState(false);
   const [deployOutput, setDeployOutput] = useState<string | null>(null);
   const [deployError, setDeployError] = useState<string | null>(null);
+  const [isRefreshingStatus, setIsRefreshingStatus] = useState(false);
+  const [isConnectingLocal, setIsConnectingLocal] = useState(false);
+  const [isAutoDetecting, setIsAutoDetecting] = useState(false);
+  const [connectionNotice, setConnectionNotice] = useState<{
+    type: 'success' | 'error' | 'info';
+    message: string;
+  } | null>(null);
   const [filterConfig, setFilterConfig] = useState<ExtractionFilterConfig>({
     layerPrefixes: ['DASH_'],
     strictLayerPrefixFilter: true,
@@ -135,30 +152,53 @@ export function BridgeAndValidationView({
     message: string;
   } | null>(null);
 
-  const refreshDeployStatus = async () => {
+  useEffect(() => {
+    if (localBridgeUrl) setUrlInput(localBridgeUrl);
+  }, [localBridgeUrl]);
+
+  useEffect(() => {
+    setTokenInput(localBridgeToken);
+  }, [localBridgeToken]);
+
+  const refreshDeployStatus = async (options?: { silent?: boolean }) => {
+    if (!options?.silent) setIsRefreshingStatus(true);
     try {
+      if (bridgeMode === 'offline') {
+        setSyncStatus(null);
+        const s = workspaceSessionReady
+          ? await bridgeApi.getBridgeDeployStatus().catch(() => null)
+          : null;
+        if (s) setDeployStatus(s);
+        return s;
+      }
+
       const [s, live, fRes] = await Promise.all([
-        bridgeApi.getBridgeDeployStatus(),
+        bridgeApi.getBridgeDeployStatus().catch(() => null),
         bridgeApi.getSyncStatus().catch(() => null),
         bridgeApi.getExtractionFilter().catch(() => null),
       ]);
-      setDeployStatus(s);
+      if (s) setDeployStatus(s);
       setSyncStatus(live);
       if (fRes?.filter) {
         setFilterConfig(fRes.filter);
         setPrefixInput(fRes.filter.layerPrefixes.join(', '));
       }
       return s;
-    } catch {
-      return null;
+    } finally {
+      if (!options?.silent) setIsRefreshingStatus(false);
     }
   };
 
   useEffect(() => {
+    if (!workspaceSessionReady) return;
     bridgeApi.getIrSchema().then(setIrSchemaText).catch(() => {});
     bridgeApi.getSelectionExporterSource().then(setSelectionCsText).catch(() => {});
-    refreshDeployStatus();
-  }, []);
+  }, [workspaceSessionReady]);
+
+  useEffect(() => {
+    refreshDeployStatus({ silent: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bridgeMode, localBridgeUrl, localBridgeToken, workspaceSessionReady, wsStatus]);
 
   const passedCount = useMemo(
     () => validationResults.filter((r) => r.passed).length,
@@ -364,36 +404,105 @@ export function BridgeAndValidationView({
         {/* Row 1: Bridge Configuration + Import/Export */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <div className="bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg p-5 space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex items-start justify-between gap-3">
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 {lang === 'fr' ? 'Transport Bridge & Synchro temps réel' : 'Bridge Transport & Live Sync'}
               </h2>
-              <div className="text-right">
-                <span className="text-xs font-mono text-slate-500 block">
-                  Active: {bridgeMode}
-                </span>
-                {syncStatus && (
-                  <span
-                    className={`text-[11px] font-mono ${
-                      syncStatus.bridgeReachable
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-amber-600 dark:text-amber-400'
-                    }`}
-                  >
-                    {syncStatus.bridgeReachable
-                      ? `AutoCAD OK · ${syncStatus.autoCadSafetyMode ?? syncStatus.safetyMode}`
-                      : lang === 'fr'
-                        ? 'AutoCAD déconnecté (App DB)'
-                        : 'AutoCAD offline (App DB)'}
-                  </span>
-                )}
+              <div className="flex items-start gap-2">
+                <div className="text-right space-y-0.5">
+                  <div className="flex items-center justify-end gap-2 text-[11px] font-mono">
+                    <span className="text-slate-500">Active: {bridgeMode}</span>
+                    <span
+                      className={
+                        wsStatus === 'connected'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : wsStatus === 'connecting'
+                            ? 'text-sky-600 dark:text-sky-400'
+                            : wsStatus === 'error'
+                              ? 'text-red-600 dark:text-red-400'
+                              : 'text-slate-400'
+                      }
+                      title={wsError || undefined}
+                    >
+                      WS:{' '}
+                      {wsStatus === 'connected'
+                        ? lang === 'fr'
+                          ? 'connecté'
+                          : 'connected'
+                        : wsStatus === 'connecting'
+                          ? lang === 'fr'
+                            ? 'connexion...'
+                            : 'connecting...'
+                          : wsStatus === 'error'
+                            ? lang === 'fr'
+                              ? 'erreur'
+                              : 'error'
+                            : lang === 'fr'
+                              ? 'hors ligne'
+                              : 'offline'}
+                    </span>
+                  </div>
+                  {bridgeMode === 'offline' ? (
+                    <span className="text-[11px] font-mono text-amber-600 dark:text-amber-400 block">
+                      {lang === 'fr' ? 'Mode hors ligne' : 'Offline mode'}
+                    </span>
+                  ) : (
+                    syncStatus && (
+                      <span
+                        className={`text-[11px] font-mono block ${
+                          syncStatus.bridgeReachable
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                        }`}
+                        title={syncStatus.autoCadError || undefined}
+                      >
+                        {syncStatus.bridgeReachable
+                          ? `AutoCAD OK${syncStatus.autoCadActiveDocument ? ` · ${syncStatus.autoCadActiveDocument}` : ''} · ${syncStatus.autoCadSafetyMode ?? syncStatus.safetyMode}`
+                          : syncStatus.activeSessionDetected
+                            ? lang === 'fr'
+                              ? 'Session AutoCAD détectée mais injoignable'
+                              : 'AutoCAD session detected but unreachable'
+                            : lang === 'fr'
+                              ? 'AutoCAD déconnecté (App DB)'
+                              : 'AutoCAD offline (App DB)'}
+                      </span>
+                    )
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => refreshDeployStatus()}
+                  disabled={isRefreshingStatus}
+                  title={lang === 'fr' ? 'Actualiser le statut' : 'Refresh status'}
+                  aria-label={lang === 'fr' ? 'Actualiser le statut' : 'Refresh status'}
+                  className="p-1.5 rounded border border-slate-200 dark:border-slate-800 text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-900 disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingStatus ? 'animate-spin' : ''}`} />
+                </button>
               </div>
             </div>
 
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
-                onClick={onUseWorkspaceBridge}
+                onClick={async () => {
+                  setConnectionNotice(null);
+                  const res = await onUseWorkspaceBridge();
+                  if (res.ok) {
+                    setConnectionNotice({
+                      type: 'success',
+                      message:
+                        lang === 'fr'
+                          ? 'Connecté au serveur Workspace (HTTP + WebSocket).'
+                          : 'Connected to Workspace sync server (HTTP + WebSocket).',
+                    });
+                  } else {
+                    setConnectionNotice({
+                      type: 'error',
+                      message: res.error || (lang === 'fr' ? 'Serveur Workspace inaccessible.' : 'Workspace server unreachable.'),
+                    });
+                  }
+                }}
                 className={`px-3 py-1.5 rounded text-xs font-medium border cursor-pointer ${
                   bridgeMode === 'workspace'
                     ? 'border-sky-600 bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300'
@@ -404,7 +513,11 @@ export function BridgeAndValidationView({
               </button>
               <button
                 type="button"
-                onClick={onToggleOfflineMode}
+                onClick={() => {
+                  setConnectionNotice(null);
+                  setSyncStatus(null);
+                  onToggleOfflineMode();
+                }}
                 className={`px-3 py-1.5 rounded text-xs font-medium border cursor-pointer ${
                   bridgeMode === 'offline'
                     ? 'border-amber-600 bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300'
@@ -440,35 +553,151 @@ export function BridgeAndValidationView({
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => onConnectLocalBridge(urlInput, tokenInput)}
-                  className="px-3 py-1.5 rounded text-xs font-medium border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-900 cursor-pointer"
+                  disabled={isConnectingLocal || isAutoDetecting}
+                  onClick={async () => {
+                    setIsConnectingLocal(true);
+                    setConnectionNotice(null);
+                    try {
+                      const res = await onConnectLocalBridge(urlInput, tokenInput);
+                      if (res.ok) {
+                        setConnectionNotice({
+                          type: 'success',
+                          message:
+                            lang === 'fr'
+                              ? `Connecté au Bridge AutoCAD${res.activeDocument ? ` (${res.activeDocument})` : ''}.`
+                              : `Connected to local AutoCAD Bridge${res.activeDocument ? ` (${res.activeDocument})` : ''}.`,
+                        });
+                      } else {
+                        setConnectionNotice({
+                          type: 'error',
+                          message:
+                            res.error ||
+                            (lang === 'fr'
+                              ? 'Échec de connexion au Bridge AutoCAD local.'
+                              : 'Failed to connect to local AutoCAD Bridge.'),
+                        });
+                      }
+                    } finally {
+                      setIsConnectingLocal(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded text-xs font-medium border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-900 disabled:opacity-50 cursor-pointer"
                 >
-                  {lang === 'fr' ? 'Connecter au Bridge C#' : 'Connect to Local C# Bridge'}
+                  {isConnectingLocal
+                    ? lang === 'fr'
+                      ? 'Connexion...'
+                      : 'Connecting...'
+                    : lang === 'fr'
+                      ? 'Connecter au Bridge C#'
+                      : 'Connect to Local C# Bridge'}
                 </button>
                 <button
                   type="button"
+                  disabled={isAutoDetecting || isConnectingLocal}
                   onClick={async () => {
-                    const status = await refreshDeployStatus();
-                    if (status?.activeSession?.token) {
-                      setUrlInput(status.activeSession.url);
-                      setTokenInput(status.activeSession.token);
-                      onConnectLocalBridge(status.activeSession.url, status.activeSession.token);
-                    } else {
-                      setDeployError(
-                        lang === 'fr'
-                          ? 'Aucune session AutoCAD active détectée. Lancez AutoCAD (ou STARTDASHBOARD).'
-                          : 'No active AutoCAD Bridge session detected. Start AutoCAD (or run STARTDASHBOARD).'
-                      );
+                    setIsAutoDetecting(true);
+                    setConnectionNotice(null);
+                    try {
+                      const status = await refreshDeployStatus({ silent: true });
+                      if (!status) {
+                        setConnectionNotice({
+                          type: 'error',
+                          message:
+                            lang === 'fr'
+                              ? 'Impossible d’interroger le serveur local pour détecter une session AutoCAD.'
+                              : 'Unable to query local server to discover an AutoCAD session.',
+                        });
+                        return;
+                      }
+                      if (!status.isWindows) {
+                        setConnectionNotice({
+                          type: 'info',
+                          message:
+                            lang === 'fr'
+                              ? 'L’auto-détection locale nécessite Windows avec le serveur lancé sur le même PC (npm run dev).'
+                              : 'Local auto-detection requires Windows with the app server running locally (npm run dev).',
+                        });
+                        return;
+                      }
+                      const session = status.activeSession;
+                      if (!session?.token || !session?.url) {
+                        setConnectionNotice({
+                          type: 'info',
+                          message:
+                            lang === 'fr'
+                              ? 'Aucune session AutoCAD active détectée. Lancez AutoCAD (ou exécutez STARTDASHBOARD).'
+                              : 'No active AutoCAD Bridge session detected. Start AutoCAD (or run STARTDASHBOARD).',
+                        });
+                        return;
+                      }
+                      setUrlInput(session.url);
+                      setTokenInput(session.token);
+                      if (session.reachable === false) {
+                        setConnectionNotice({
+                          type: 'error',
+                          message:
+                            session.error ||
+                            (lang === 'fr'
+                              ? `Session trouvée (${session.url}) mais AutoCAD ne répond plus. Relancez STARTDASHBOARD.`
+                              : `Session found (${session.url}) but AutoCAD is not responding. Re-run STARTDASHBOARD.`),
+                        });
+                        return;
+                      }
+                      const res = await onConnectLocalBridge(session.url, session.token);
+                      if (res.ok) {
+                        setConnectionNotice({
+                          type: 'success',
+                          message:
+                            lang === 'fr'
+                              ? `Session AutoCAD détectée et connectée${res.activeDocument ? ` (${res.activeDocument})` : ''}.`
+                              : `AutoCAD session detected and connected${res.activeDocument ? ` (${res.activeDocument})` : ''}.`,
+                        });
+                      } else {
+                        setConnectionNotice({
+                          type: 'error',
+                          message:
+                            res.error ||
+                            (lang === 'fr'
+                              ? 'Session trouvée mais la connexion directe a échoué.'
+                              : 'Session found but direct connection failed.'),
+                        });
+                      }
+                    } finally {
+                      setIsAutoDetecting(false);
                     }
                   }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/50 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/50 disabled:opacity-50 cursor-pointer"
                 >
                   <Zap className="w-3.5 h-3.5" />
                   <span>
-                    {lang === 'fr' ? 'Auto-détecter session AutoCAD' : 'Auto-Detect AutoCAD Session'}
+                    {isAutoDetecting
+                      ? lang === 'fr'
+                        ? 'Détection...'
+                        : 'Detecting...'
+                      : lang === 'fr'
+                        ? 'Auto-détecter session AutoCAD'
+                        : 'Auto-Detect AutoCAD Session'}
                   </span>
                 </button>
               </div>
+              {connectionNotice && (
+                <p
+                  className={`text-[11px] rounded px-2.5 py-1.5 border ${
+                    connectionNotice.type === 'error'
+                      ? 'text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900/60'
+                      : connectionNotice.type === 'success'
+                        ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/60'
+                        : 'text-sky-700 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/30 border-sky-200 dark:border-sky-900/60'
+                  }`}
+                >
+                  {connectionNotice.message}
+                </p>
+              )}
+              {wsStatus === 'error' && wsError && !connectionNotice && (
+                <p className="text-[11px] rounded px-2.5 py-1.5 border text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900/60">
+                  {wsError}
+                </p>
+              )}
             </div>
 
             {/* Automatic .bundle Deployment */}
@@ -512,6 +741,7 @@ export function BridgeAndValidationView({
                       const res = await bridgeApi.deployAutoCadBridge(autoStartOpt);
                       setDeployStatus(res);
                       setDeployOutput(res.output);
+                      await refreshDeployStatus({ silent: true });
                     } catch (err) {
                       setDeployError((err as Error).message);
                     } finally {
@@ -543,6 +773,7 @@ export function BridgeAndValidationView({
                         const res = await bridgeApi.uninstallAutoCadBridge();
                         setDeployStatus(res);
                         setDeployOutput(res.output);
+                        await refreshDeployStatus({ silent: true });
                       } catch (err) {
                         setDeployError((err as Error).message);
                       } finally {

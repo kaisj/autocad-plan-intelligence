@@ -173,7 +173,10 @@ namespace Kjl.AutoCadBridge
             };
 
             plan.Layers.AddRange(layerLookup.Values);
-            tr.Commit();
+            if (filter.WriteMissingUuidsToDictionary)
+            {
+                tr.Commit();
+            }
             _logger.Info($"Extracted {plan.Zones.Count} zones ({plan.BackgroundEntities.Count} bg entities) from {plan.Document.Name}.");
             return plan;
         }

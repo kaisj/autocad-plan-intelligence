@@ -71,11 +71,23 @@ export function resolveZoneVisualStyle(
   mode: SymbologyMode,
   plan: PlanDocument,
   prefs: VisualPreferences,
-  darkMode: boolean
+  darkMode: boolean,
+  layerColorOverrides?: Record<string, string>,
+  applyLayerColorToZones = true
 ): ZoneVisualStyle {
   const lang: AppLanguage = prefs.language;
   const lotMap = new Map<string, LotEntity>((plan.lots ?? []).map((l) => [l.id, l]));
   const layerMap = new Map(plan.layers.map((l) => [l.name, l]));
+  const overrideColor = layerColorOverrides?.[zone.layer];
+
+  if (overrideColor && (applyLayerColorToZones || mode === 'LAYER')) {
+    return {
+      key: `override:${zone.layer}`,
+      label: `${zone.layer}`,
+      fillHex: overrideColor,
+      strokeHex: darkMode ? '#E2E8F0' : '#1E293B',
+    };
+  }
 
   switch (mode) {
     case 'LOT': {
@@ -109,7 +121,7 @@ export function resolveZoneVisualStyle(
 
     case 'LAYER': {
       const layer = layerMap.get(zone.layer);
-      const fillHex = layer?.colorHex || zone.trueColorHex || '#0284C7';
+      const fillHex = overrideColor || layer?.colorHex || zone.trueColorHex || '#0284C7';
       return {
         key: zone.layer,
         label: zone.layer,
@@ -173,13 +185,23 @@ export function buildDynamicLegend(
   mode: SymbologyMode,
   plan: PlanDocument,
   prefs: VisualPreferences,
-  darkMode: boolean
+  darkMode: boolean,
+  layerColorOverrides?: Record<string, string>,
+  applyLayerColorToZones = true
 ): LegendEntry[] {
   const totalArea = zones.reduce((sum, z) => sum + z.area, 0);
   const buckets = new Map<string, { label: string; colorHex: string; count: number; area: number }>();
 
   for (const z of zones) {
-    const style = resolveZoneVisualStyle(z, mode, plan, prefs, darkMode);
+    const style = resolveZoneVisualStyle(
+      z,
+      mode,
+      plan,
+      prefs,
+      darkMode,
+      layerColorOverrides,
+      applyLayerColorToZones
+    );
     const cur = buckets.get(style.key) ?? {
       label: style.label,
       colorHex: style.fillHex,

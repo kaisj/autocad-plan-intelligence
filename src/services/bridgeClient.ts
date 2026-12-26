@@ -28,16 +28,29 @@ export interface DocumentSummary {
 
 export interface SyncStatusResponse {
   bridgeReachable: boolean;
+  activeSessionDetected?: boolean;
   autoCadActiveDocument: string | null;
   autoCadDocumentId: string | null;
   autoCadSafetyMode: SyncMode | null;
   autoCadRevision: number | null;
   autoCadLastSyncedAt: string | null;
+  autoCadError?: string | null;
   safetyMode: SyncMode;
   activeDocumentId: string;
   activeDocumentName: string;
   documentRevision: number;
   sourceType: string;
+}
+
+export interface LocalBridgeHealthResult {
+  ok: boolean;
+  status: number;
+  bridge?: string;
+  bridgeActive?: boolean;
+  activeDocument?: string | null;
+  safetyMode?: SyncMode;
+  authValid?: boolean;
+  error?: string;
 }
 
 export interface BridgeEndpointConfig {
@@ -59,6 +72,12 @@ export class ConflictError extends Error {
 
 export class BridgeApiClient {
   private workspaceToken = '';
+  private sessionBootstrapPromise: Promise<{
+    token: string;
+    safetyMode: SyncMode;
+    activeDocumentId: string;
+    preferences?: VisualPreferences;
+  }> | null = null;
   private config: BridgeEndpointConfig = {
     mode: 'workspace',
     baseUrl: '',
@@ -74,7 +93,7 @@ export class BridgeApiClient {
   }
 
   private url(path: string): string {
-    const base = this.config.baseUrl.replace(/\/$/, '');
+    const base = this.config.baseUrl.replace(/\/+$/, '');
     return `${base}${path}`;
   }
 
@@ -88,11 +107,40 @@ export class BridgeApiClient {
 
   private workspaceHeaders(): Record<string, string> {
     const h: Record<string, string> = { 'Content-Type': 'application/json' };
-    const tok = this.workspaceToken || this.config.token;
+    const tok = this.workspaceToken || (this.config.mode === 'workspace' ? this.config.token : '');
     if (tok) {
       h['Authorization'] = `Bearer ${tok}`;
     }
     return h;
+  }
+
+  private async ensureWorkspaceToken(): Promise<void> {
+    if (this.workspaceToken) return;
+    await this.fetchWorkspaceSessionInternal();
+  }
+
+  private async fetchWorkspaceSessionInternal(): Promise<{
+    token: string;
+    safetyMode: SyncMode;
+    activeDocumentId: string;
+    preferences?: VisualPreferences;
+  }> {
+    if (!this.sessionBootstrapPromise) {
+      this.sessionBootstrapPromise = (async () => {
+        const res = await fetch('/api/session', {
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!res.ok) {
+          throw new Error(`Failed to initialize bridge session (HTTP ${res.status}).`);
+        }
+        const data = await res.json();
+        this.workspaceToken = data.token;
+        return data;
+      })().finally(() => {
+        this.sessionBootstrapPromise = null;
+      });
+    }
+    return this.sessionBootstrapPromise;
   }
 
   async bootstrapWorkspaceSession(): Promise<{
@@ -101,16 +149,102 @@ export class BridgeApiClient {
     activeDocumentId: string;
     preferences?: VisualPreferences;
   }> {
-    const res = await fetch('/api/session');
-    if (!res.ok) throw new Error('Failed to initialize bridge session.');
-    const data = await res.json();
-    this.workspaceToken = data.token;
+    const data = await this.fetchWorkspaceSessionInternal();
     this.config = {
       mode: 'workspace',
       baseUrl: '',
       token: data.token,
     };
     return data;
+  }
+
+  async probeLocalBridgeHealth(
+    rawUrl: string,
+    token?: string,
+    timeoutMs = 2500
+  ): Promise<LocalBridgeHealthResult> {
+    const trimmed = rawUrl.trim().replace(/\/+$/, '');
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return { ok: false, status: 0, error: 'URL invalide (utilisez http://127.0.0.1:5080).' };
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { ok: false, status: 0, error: 'Le protocole doit être http:// ou https://.' };
+    }
+    const baseUrl = parsed.origin;
+
+    try {
+      const healthRes = await fetch(`${baseUrl}/api/health`, {
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const healthData = (await healthRes.json().catch(() => ({}))) as {
+        bridge?: string;
+        bridgeActive?: boolean;
+        activeDocument?: string | null;
+        safetyMode?: SyncMode;
+        error?: string;
+      };
+      if (!healthRes.ok) {
+        return {
+          ok: false,
+          status: healthRes.status,
+          error: healthData.error || `HTTP ${healthRes.status} on /api/health`,
+        };
+      }
+
+      if (token) {
+        const authRes = await fetch(`${baseUrl}/api/sync-status`, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (authRes.status === 401) {
+          return {
+            ok: false,
+            status: 401,
+            bridge: healthData.bridge,
+            bridgeActive: healthData.bridgeActive,
+            activeDocument: healthData.activeDocument ?? null,
+            safetyMode: healthData.safetyMode,
+            authValid: false,
+            error: 'Token de session refusé (401 Unauthorized). Vérifiez le token affiché par STARTDASHBOARD.',
+          };
+        }
+        if (!authRes.ok) {
+          return {
+            ok: false,
+            status: authRes.status,
+            bridge: healthData.bridge,
+            authValid: false,
+            error: `Erreur d'authentification /api/sync-status (HTTP ${authRes.status}).`,
+          };
+        }
+      }
+
+      return {
+        ok: true,
+        status: healthRes.status,
+        bridge: healthData.bridge,
+        bridgeActive: healthData.bridgeActive,
+        activeDocument: healthData.activeDocument ?? null,
+        safetyMode: healthData.safetyMode,
+        authValid: token ? true : undefined,
+      };
+    } catch (err) {
+      const isHttpsMixed =
+        typeof window !== 'undefined' &&
+        window.location.protocol === 'https:' &&
+        parsed.protocol === 'http:';
+      const msg = (err as Error).message || 'Network error';
+      return {
+        ok: false,
+        status: 0,
+        error: isHttpsMixed
+          ? `Impossible de joindre ${baseUrl} depuis une page HTTPS (contenu mixte bloqué ou Bridge non démarré). Lancez l'app en local (npm run dev).`
+          : `Impossible de joindre ${baseUrl} (${msg}).`,
+      };
+    }
   }
 
   async updatePreferences(patch: Partial<VisualPreferences>): Promise<VisualPreferences> {
@@ -159,9 +293,38 @@ export class BridgeApiClient {
   }
 
   async getSyncStatus(): Promise<SyncStatusResponse> {
-    const res = await fetch(this.url('/api/sync-status'), { headers: this.headers() });
-    if (!res.ok) throw new Error('Failed to check sync status.');
-    return res.json();
+    const res = await fetch(this.url('/api/sync-status'), {
+      headers: this.headers(),
+      signal: AbortSignal.timeout(4000),
+    });
+    const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok) {
+      throw new Error((data.error as string) || `Failed to check sync status (HTTP ${res.status}).`);
+    }
+    // Normalize direct C# AutoCAD Bridge shape vs Express workspace proxy shape
+    if ('bridgeActive' in data && !('bridgeReachable' in data)) {
+      const safetyMode = (data.safetyMode as SyncMode | undefined) ?? 'READ_ONLY';
+      const activeDoc = (data.activeDocument as string | null | undefined) ?? null;
+      const docId = (data.documentId as string | null | undefined) ?? '';
+      const docRev = typeof data.documentRevision === 'number' ? data.documentRevision : 0;
+      const lastSynced = (data.lastSyncedAt as string | null | undefined) ?? null;
+      return {
+        bridgeReachable: Boolean(data.bridgeActive),
+        activeSessionDetected: true,
+        autoCadActiveDocument: activeDoc,
+        autoCadDocumentId: docId || null,
+        autoCadSafetyMode: safetyMode,
+        autoCadRevision: docRev,
+        autoCadLastSyncedAt: lastSynced,
+        autoCadError: null,
+        safetyMode,
+        activeDocumentId: docId,
+        activeDocumentName: activeDoc ?? '',
+        documentRevision: docRev,
+        sourceType: 'LIVE_AUTOCAD',
+      };
+    }
+    return data as unknown as SyncStatusResponse;
   }
 
   async triggerFullSync(): Promise<{
@@ -204,7 +367,10 @@ export class BridgeApiClient {
     filter: ExtractionFilterConfig;
     autoCadSynced?: boolean;
   }> {
-    const res = await fetch(this.url('/api/extraction-filter'), { headers: this.headers() });
+    const res = await fetch(this.url('/api/extraction-filter'), {
+      headers: this.headers(),
+      signal: AbortSignal.timeout(4000),
+    });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || 'Failed to load extraction filter.');
     if (Array.isArray(data.layerPrefixes)) {
@@ -413,34 +579,40 @@ export class BridgeApiClient {
   }
 
   async downloadBridgePackage(): Promise<Blob> {
-    const res = await fetch(this.url('/api/bridge-package'), { headers: this.headers() });
+    await this.ensureWorkspaceToken();
+    const res = await fetch('/api/bridge-package', { headers: this.workspaceHeaders() });
     if (!res.ok) throw new Error('Failed to generate ZIP package.');
     return res.blob();
   }
 
   async getIrSchema(): Promise<string> {
-    const res = await fetch(this.url('/api/schema/ir'), { headers: this.headers() });
+    await this.ensureWorkspaceToken();
+    const res = await fetch('/api/schema/ir', { headers: this.workspaceHeaders() });
     if (!res.ok) throw new Error('Failed to load IR JSON Schema.');
     return res.text();
   }
 
   async getSelectionExporterSource(): Promise<string> {
-    const res = await fetch(this.url('/api/bridge-source/selection-exporter'), {
-      headers: this.headers(),
+    await this.ensureWorkspaceToken();
+    const res = await fetch('/api/bridge-source/selection-exporter', {
+      headers: this.workspaceHeaders(),
     });
     if (!res.ok) throw new Error('Failed to load SelectionExporter.cs source.');
     return res.text();
   }
 
   async getBridgeDeployStatus(): Promise<BridgeDeployStatus> {
+    await this.ensureWorkspaceToken();
     const res = await fetch('/api/bridge/deploy-status', {
       headers: this.workspaceHeaders(),
+      signal: AbortSignal.timeout(4500),
     });
-    if (!res.ok) throw new Error('Failed to check bridge deployment status.');
+    if (!res.ok) throw new Error(`Failed to check bridge deployment status (HTTP ${res.status}).`);
     return res.json();
   }
 
   async deployAutoCadBridge(autoStart: boolean): Promise<BridgeDeployResult> {
+    await this.ensureWorkspaceToken();
     const res = await fetch('/api/bridge/deploy', {
       method: 'POST',
       headers: this.workspaceHeaders(),
@@ -454,6 +626,7 @@ export class BridgeApiClient {
   }
 
   async uninstallAutoCadBridge(): Promise<BridgeDeployResult> {
+    await this.ensureWorkspaceToken();
     const res = await fetch('/api/bridge/uninstall', {
       method: 'POST',
       headers: this.workspaceHeaders(),
@@ -469,6 +642,7 @@ export class BridgeApiClient {
     fileName: string,
     base64: string
   ): Promise<{ plan: PlanDocument; log: SyncLogEntry; engine: string }> {
+    await this.ensureWorkspaceToken();
     const res = await fetch('/api/cad/import-dwg', {
       method: 'POST',
       headers: this.workspaceHeaders(),
@@ -482,6 +656,7 @@ export class BridgeApiClient {
   }
 
   async readActiveAutoCadDwg(): Promise<{ plan: PlanDocument; log: SyncLogEntry; dwg: string }> {
+    await this.ensureWorkspaceToken();
     const res = await fetch('/api/cad/read-active-dwg', {
       method: 'POST',
       headers: this.workspaceHeaders(),
@@ -627,6 +802,8 @@ export interface BridgeDeployStatus {
     dwg?: string;
     pid?: number;
     updatedAt?: string;
+    reachable?: boolean;
+    error?: string;
   } | null;
 }
 

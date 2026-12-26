@@ -94,7 +94,7 @@ foreach ($t in $Targets) {
         continue
     }
     $built++
-    Write-Host "[OK] DLL prete ($okFw) : $outDir\KjlAutoCadBridge.dll" -ForegroundColor Green
+    Write-Host "[OK] DLL prete ($okFw) : $outDir\Kjlsmartplanbridge.dll" -ForegroundColor Green
 }
 
 if ($built -eq 0) {

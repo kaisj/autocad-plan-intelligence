@@ -6,8 +6,11 @@ import {
   Eye,
   EyeOff,
   FolderPlus,
+  Lock,
   ScanSearch,
   Search,
+  SlidersHorizontal,
+  Snowflake,
   Trash2,
 } from 'lucide-react';
 import { getStatusLabel, getValidationLabel, t, type AppLanguage } from '../i18n/translations';
@@ -21,6 +24,7 @@ import type {
   ZoneStatus,
 } from '../types/cad';
 import { getStatusConfig } from '../utils/symbology';
+import { LayerManagerModal, type BulkLayerPatch } from './LayerManagerModal';
 
 interface LayerAndFilterSidebarProps {
   lang: AppLanguage;
@@ -28,8 +32,15 @@ interface LayerAndFilterSidebarProps {
   layers: LayerInfo[];
   lots: LotEntity[];
   hiddenLayers: Set<string>;
+  lockedLayers: Set<string>;
+  frozenLayers: Set<string>;
+  layerColorOverrides: Record<string, string>;
+  applyLayerColorToZones: boolean;
+  onToggleApplyColorToZones: (value: boolean) => void;
   onToggleLayer: (layerName: string) => void;
   onSetAllLayers: (visible: boolean) => void;
+  onApplyLayerPatch: (layerNames: string[], patch: BulkLayerPatch) => void;
+  onResetAllLayers: () => void;
   isolatedLotId: string | null;
   onIsolateLot: (lotId: string | null) => void;
   onToggleLotVisible: (lotId: string) => void;
@@ -62,8 +73,15 @@ export function LayerAndFilterSidebar({
   layers,
   lots,
   hiddenLayers,
+  lockedLayers,
+  frozenLayers,
+  layerColorOverrides,
+  applyLayerColorToZones,
+  onToggleApplyColorToZones,
   onToggleLayer,
   onSetAllLayers,
+  onApplyLayerPatch,
+  onResetAllLayers,
   isolatedLotId,
   onIsolateLot,
   onToggleLotVisible,
@@ -94,6 +112,10 @@ export function LayerAndFilterSidebar({
   const [newLotCode, setNewLotCode] = useState('');
   const [newLotName, setNewLotName] = useState('');
   const [newLotColor, setNewLotColor] = useState('#0284C7');
+  const [layerModalOpen, setLayerModalOpen] = useState(false);
+
+  const activeLayerOverrideCount =
+    lockedLayers.size + frozenLayers.size + Object.keys(layerColorOverrides).length;
 
   const toggleLotExpanded = (id: string) => {
     setExpandedLots((prev) => {
@@ -402,11 +424,11 @@ export function LayerAndFilterSidebar({
 
         {/* CAD Layer Tree */}
         <section className={`${pad} space-y-2`}>
-          <div className="flex items-center justify-between">
-            <h2 className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-xs font-semibold text-slate-700 dark:text-slate-300 truncate">
               {t(lang, 'layersTitle')}
             </h2>
-            <div className="flex items-center gap-2 text-[11px]">
+            <div className="flex items-center gap-1.5 text-[11px] shrink-0">
               <button
                 type="button"
                 onClick={() => onSetAllLayers(true)}
@@ -425,9 +447,34 @@ export function LayerAndFilterSidebar({
             </div>
           </div>
 
+          <button
+            type="button"
+            onClick={() => setLayerModalOpen(true)}
+            className="w-full inline-flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <SlidersHorizontal className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+              <span>
+                {lang === 'fr' ? 'Gérer les sous-calques DWG' : 'Manage DWG Sub-layers'}
+              </span>
+            </span>
+            {activeLayerOverrideCount > 0 ? (
+              <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300 tabular-nums">
+                {activeLayerOverrideCount}
+              </span>
+            ) : (
+              <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+                {layers.length}
+              </span>
+            )}
+          </button>
+
           <div className="space-y-0.5">
             {layers.map((layer) => {
               const isHidden = hiddenLayers.has(layer.name);
+              const isLocked = lockedLayers.has(layer.name);
+              const isFrozen = frozenLayers.has(layer.name);
+              const effectiveColor = layerColorOverrides[layer.name] || layer.colorHex;
               return (
                 <button
                   key={layer.name}
@@ -439,20 +486,35 @@ export function LayerAndFilterSidebar({
                     <span
                       className="w-2.5 h-2.5 rounded-xs shrink-0 border border-black/10"
                       style={{
-                        backgroundColor: isHidden ? 'transparent' : layer.colorHex,
+                        backgroundColor: isHidden || isFrozen ? 'transparent' : effectiveColor,
+                        borderColor: effectiveColor,
                       }}
                     />
                     <span
                       className={`text-xs font-mono truncate ${
-                        isHidden
-                          ? 'text-slate-400 line-through'
-                          : 'text-slate-700 dark:text-slate-200'
+                        isFrozen
+                          ? 'text-cyan-700/70 dark:text-cyan-400/70 line-through'
+                          : isHidden
+                            ? 'text-slate-400 line-through'
+                            : 'text-slate-700 dark:text-slate-200'
                       }`}
                     >
                       {layer.name}
                     </span>
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex items-center gap-1 shrink-0">
+                    {isLocked && (
+                      <Lock
+                        className="w-3 h-3 text-amber-600 dark:text-amber-400"
+                        aria-label={lang === 'fr' ? 'Verrouillé' : 'Locked'}
+                      />
+                    )}
+                    {isFrozen && (
+                      <Snowflake
+                        className="w-3 h-3 text-cyan-600 dark:text-cyan-400"
+                        aria-label={lang === 'fr' ? 'Gelé' : 'Frozen'}
+                      />
+                    )}
                     <span className="text-[11px] font-mono text-slate-400 tabular-nums">
                       {layer.entityCount}
                     </span>
@@ -550,6 +612,21 @@ export function LayerAndFilterSidebar({
           )}
         </section>
       </div>
+
+      <LayerManagerModal
+        open={layerModalOpen}
+        lang={lang}
+        layers={layers}
+        hiddenLayers={hiddenLayers}
+        lockedLayers={lockedLayers}
+        frozenLayers={frozenLayers}
+        layerColorOverrides={layerColorOverrides}
+        applyLayerColorToZones={applyLayerColorToZones}
+        onToggleApplyColorToZones={onToggleApplyColorToZones}
+        onApplyLayerPatch={onApplyLayerPatch}
+        onResetAllLayers={onResetAllLayers}
+        onClose={() => setLayerModalOpen(false)}
+      />
     </aside>
   );
 }

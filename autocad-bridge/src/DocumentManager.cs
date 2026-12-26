@@ -10,10 +10,27 @@ namespace Kjl.AutoCadBridge
 {
     public class BridgeDocumentManager : IDisposable
     {
+        private sealed class QueuedWorkItem
+        {
+            private readonly Action<Document> _execute;
+            private readonly Func<bool> _isCancelled;
+
+            public bool IsCancelled => _isCancelled();
+
+            public QueuedWorkItem(Action<Document> execute, Func<bool> isCancelled)
+            {
+                _execute = execute;
+                _isCancelled = isCancelled;
+            }
+
+            public void Run(Document doc) => _execute(doc);
+        }
+
         private readonly DiagnosticLogger _logger;
-        private SynchronizationContext? _uiSyncContext;
-        private readonly ConcurrentQueue<Action> _idleQueue = new();
+        private readonly ConcurrentQueue<QueuedWorkItem> _idleQueue = new();
         private bool _idleHooked;
+        private bool _inIdleCallback;
+        private int _mainThreadId;
         private readonly object _idleLock = new();
 
         public BridgeDocumentManager(DiagnosticLogger logger)
@@ -23,15 +40,13 @@ namespace Kjl.AutoCadBridge
         }
 
         /// <summary>
-        /// Captures the AutoCAD main UI SynchronizationContext when running on the UI thread.
-        /// Call from Initialize(), OnFirstIdle(), and commands.
+        /// Captures the AutoCAD main UI thread ID and hooks Application.Idle safely
+        /// on the main thread (never from a background ThreadPool thread).
         /// </summary>
         public void CaptureMainThreadContext()
         {
-            if (SynchronizationContext.Current != null)
-            {
-                _uiSyncContext = SynchronizationContext.Current;
-            }
+            _mainThreadId = Thread.CurrentThread.ManagedThreadId;
+            EnsureIdleHooked();
         }
 
         public Document? ActiveDocument
@@ -54,49 +69,77 @@ namespace Kjl.AutoCadBridge
             lock (_idleLock)
             {
                 if (_idleHooked) return;
-                Application.Idle += OnApplicationIdle;
-                _idleHooked = true;
+                try
+                {
+                    Application.Idle += OnApplicationIdle;
+                    _idleHooked = true;
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warn($"Unable to hook Application.Idle: {ex.Message}");
+                }
             }
         }
 
         private void OnApplicationIdle(object? sender, EventArgs e)
         {
-            // Drain one queued task per idle tick while no command is active
-            var doc = ActiveDocument;
-            if (doc != null)
+            // Lock-free fast path: zero AutoCAD API calls when queue is empty (no cursor flicker)
+            if (_inIdleCallback || _idleQueue.IsEmpty) return;
+
+            _inIdleCallback = true;
+            try
             {
+                var doc = ActiveDocument;
+                if (doc == null) return;
+
                 try
                 {
+                    // Never interrupt active commands or locked documents (prevents *Annuler* loops)
                     if (!string.IsNullOrEmpty(doc.CommandInProgress))
+                        return;
+                    if (doc.LockMode() != DocumentLockMode.NotLocked)
                         return;
                 }
                 catch
                 {
-                    // continue safely if CommandInProgress is unavailable
+                    return;
+                }
+
+                // Drain expired items without touching document locks; run at most one live item per tick
+                while (_idleQueue.TryDequeue(out var item))
+                {
+                    if (item.IsCancelled) continue;
+                    item.Run(doc);
+                    break;
                 }
             }
-
-            if (_idleQueue.TryDequeue(out var action))
+            finally
             {
-                action();
+                _inIdleCallback = false;
             }
         }
 
         /// <summary>
-        /// Safely marshals AutoCAD database/editor operations onto the AutoCAD main UI thread
-        /// WITHOUT calling ExecuteInCommandContextAsync (which can trigger *Annuler* loops).
+        /// Safely marshals AutoCAD database/editor operations strictly onto AutoCAD's Application.Idle loop
+        /// WITHOUT calling ExecuteInCommandContextAsync or DispatcherSynchronizationContext.Post
+        /// (both of which can trigger *Annuler* loops and cursor flickering).
         /// </summary>
-        public async Task<T> RunInAcadContextAsync<T>(Func<Document, T> work, int timeoutMs = 15000)
+        public async Task<T> RunInAcadContextAsync<T>(
+            Func<Document, T> work,
+            int timeoutMs = 15000,
+            bool requireWriteLock = false)
         {
             var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int cancelled = 0;
 
-            void ExecuteWork()
+            void ExecuteWork(Document doc)
             {
+                if (Volatile.Read(ref cancelled) != 0) return;
                 try
                 {
-                    var doc = ActiveDocument
-                        ?? throw new InvalidOperationException("No active AutoCAD document.");
-                    using var docLock = doc.LockDocument();
+                    using var docLock = requireWriteLock
+                        ? doc.LockDocument()
+                        : doc.LockDocument(DocumentLockMode.Read, "", "", false);
                     var result = work(doc);
                     tcs.TrySetResult(result);
                 }
@@ -112,25 +155,35 @@ namespace Kjl.AutoCadBridge
                 }
             }
 
-            // Already on AutoCAD UI thread
-            if (_uiSyncContext != null && SynchronizationContext.Current == _uiSyncContext)
+            // If already executing on AutoCAD's main thread outside a command, run directly
+            if (_mainThreadId != 0 && Thread.CurrentThread.ManagedThreadId == _mainThreadId)
             {
-                ExecuteWork();
+                var doc = ActiveDocument;
+                if (doc != null)
+                {
+                    try
+                    {
+                        if (string.IsNullOrEmpty(doc.CommandInProgress) &&
+                            doc.LockMode() == DocumentLockMode.NotLocked)
+                        {
+                            ExecuteWork(doc);
+                            return await tcs.Task.ConfigureAwait(false);
+                        }
+                    }
+                    catch
+                    {
+                        // fall through to idle queue
+                    }
+                }
             }
-            else if (_uiSyncContext != null)
-            {
-                _uiSyncContext.Post(_ => ExecuteWork(), null);
-            }
-            else
-            {
-                EnsureIdleHooked();
-                _idleQueue.Enqueue(ExecuteWork);
-            }
+
+            _idleQueue.Enqueue(new QueuedWorkItem(ExecuteWork, () => Volatile.Read(ref cancelled) != 0));
 
             var completed = await Task.WhenAny(tcs.Task, Task.Delay(timeoutMs)).ConfigureAwait(false);
             if (completed != tcs.Task)
             {
-                throw new TimeoutException($"AutoCAD main thread did not respond within {timeoutMs / 1000}s (check for open AutoCAD modal dialogs).");
+                Interlocked.Exchange(ref cancelled, 1);
+                throw new TimeoutException($"AutoCAD main thread did not respond within {timeoutMs / 1000}s (check for open AutoCAD modal dialogs or active commands).");
             }
 
             return await tcs.Task.ConfigureAwait(false);
@@ -234,6 +287,7 @@ namespace Kjl.AutoCadBridge
 
         public void Dispose()
         {
+            while (_idleQueue.TryDequeue(out _)) { }
             lock (_idleLock)
             {
                 if (_idleHooked)

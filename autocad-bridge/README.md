@@ -1,4 +1,4 @@
-# KJL AutoCAD .NET Bridge (`KjlAutoCadBridge`)
+# KJL AutoCAD .NET Bridge (`Kjlsmartplan` / `KjlsmartplanBridge.bundle`)
 
 Native AutoCAD C# plugin connecting an active AutoCAD DWG directly to the KJL Plan Intelligence React + SVG dashboard over localhost REST + WebSocket (`127.0.0.1:5080`).
 
@@ -15,14 +15,14 @@ Native AutoCAD C# plugin connecting an active AutoCAD DWG directly to the KJL Pl
 Run once from the project root (or click **Auto-Deploy to AutoCAD** in **Bridge & Technique**):
 
 ```powershell
-# Compile and install KjlAutoCadBridge.bundle into %APPDATA%\Autodesk\ApplicationPlugins\
+# Compile and install KjlsmartplanBridge.bundle into %APPDATA%\Autodesk\ApplicationPlugins\
 npm run bridge:deploy
 
 # Same, with automatic bridge startup when AutoCAD opens:
 npm run bridge:deploy:autostart
 ```
 
-AutoCAD 2015 and 2024–2027 will load `KjlAutoCadBridge.dll` automatically on startup without running `NETLOAD`.
+AutoCAD 2015 and 2024–2027 will load `Kjlsmartplanbridge.dll` automatically on startup without running `NETLOAD`.
 
 ### Option 2 — Build local DLLs only (`autocad-bridge/dist/`)
 
@@ -42,7 +42,7 @@ dotnet build autocad-bridge/src/KjlAutoCadBridge.csproj -c Release -f net48 -p:A
 
 ## Loading & Running in AutoCAD
 
-1. If you used **Option 1**, restart AutoCAD — the plugin loads automatically! Otherwise run `NETLOAD` and select `KjlAutoCadBridge.dll`.
+1. If you used **Option 1**, restart AutoCAD — the plugin loads automatically! Otherwise run `NETLOAD` and select `Kjlsmartplanbridge.dll`.
 2. Open your engineering `.dwg` file in AutoCAD.
 3. Run `STARTDASHBOARD` in the AutoCAD command line (skipped automatically if deployed with `-AutoStart`).
 4. In the dashboard's **Bridge & Technique** panel, click **Auto-Detect AutoCAD Session** (or paste the **Session Bearer Token** next to `http://127.0.0.1:5080`).

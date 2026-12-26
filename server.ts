@@ -96,7 +96,7 @@ function readLocalBridgeSession(): LocalBridgeSession | null {
   if (process.platform !== 'win32') return null;
   const localAppData = process.env.LOCALAPPDATA || '';
   if (!localAppData) return null;
-  const sessionFile = path.join(localAppData, 'KjlPlanIntelligence', 'bridge-session.json');
+  const sessionFile = path.join(localAppData, 'KjlSmartPlanBridge', 'bridge-session.json');
   if (!fs.existsSync(sessionFile)) return null;
   try {
     const raw = fs.readFileSync(sessionFile, 'utf-8').replace(/^\uFEFF/, '').trim();
@@ -428,13 +428,40 @@ async function startServer() {
     const msg = JSON.stringify({ type, payload, timestamp: new Date().toISOString() });
     wss.clients.forEach((client) => {
       if (client.readyState === WebSocket.OPEN) {
-        client.send(msg);
+        try {
+          client.send(msg);
+        } catch {
+          // ignore transient send errors on closing sockets
+        }
       }
     });
   }
 
+  const aliveSockets = new WeakMap<WebSocket, boolean>();
+  const wsHeartbeat = setInterval(() => {
+    wss.clients.forEach((client) => {
+      if (aliveSockets.get(client) === false) {
+        client.terminate();
+        return;
+      }
+      aliveSockets.set(client, false);
+      try {
+        client.ping();
+      } catch {
+        client.terminate();
+      }
+    });
+  }, 30000);
+  server.on('close', () => clearInterval(wsHeartbeat));
+
   server.on('upgrade', (request, socket, head) => {
-    const url = new URL(request.url ?? '/', `http://${request.headers.host}`);
+    let url: URL;
+    try {
+      url = new URL(request.url ?? '/', `http://${request.headers.host || '127.0.0.1'}`);
+    } catch {
+      socket.destroy();
+      return;
+    }
     if (url.pathname !== '/ws') {
       socket.destroy();
       return;
@@ -451,18 +478,27 @@ async function startServer() {
   });
 
   wss.on('connection', (ws) => {
+    aliveSockets.set(ws, true);
+    ws.on('pong', () => aliveSockets.set(ws, true));
+    ws.on('error', () => {
+      // avoid unhandled socket errors on abrupt disconnects
+    });
     const state = store.getState();
-    ws.send(
-      JSON.stringify({
-        type: 'connection:established',
-        payload: {
-          activeDocumentId: state.activeDocumentId,
-          safetyMode: state.safetyMode,
-          clientCount: wss.clients.size,
-        },
-        timestamp: new Date().toISOString(),
-      })
-    );
+    try {
+      ws.send(
+        JSON.stringify({
+          type: 'connection:established',
+          payload: {
+            activeDocumentId: state.activeDocumentId,
+            safetyMode: state.safetyMode,
+            clientCount: wss.clients.size,
+          },
+          timestamp: new Date().toISOString(),
+        })
+      );
+    } catch {
+      // ignore if socket closed immediately
+    }
   });
 
   function requireBearerAuth(req: Request, res: Response, next: NextFunction) {
@@ -876,13 +912,16 @@ async function startServer() {
       zoneCount?: number;
     }>('GET', '/api/sync-status', undefined, 1500);
 
+    const bridgeReachable = bridge.reachable && bridge.status === 200;
     res.json({
-      bridgeReachable: bridge.reachable && bridge.status === 200,
+      bridgeReachable,
+      activeSessionDetected: Boolean(bridge.session),
       autoCadActiveDocument: bridge.data?.activeDocument ?? null,
       autoCadDocumentId: bridge.data?.documentId ?? null,
       autoCadSafetyMode: bridge.data?.safetyMode ?? null,
       autoCadRevision: bridge.data?.documentRevision ?? null,
       autoCadLastSyncedAt: bridge.data?.lastSyncedAt ?? null,
+      autoCadError: bridgeReachable ? null : bridge.error ?? null,
       safetyMode: state.safetyMode,
       activeDocumentId: plan.document.id,
       activeDocumentName: plan.document.name,
@@ -1828,7 +1867,7 @@ async function startServer() {
     const appData = process.env.APPDATA || '';
     const localAppData = process.env.LOCALAPPDATA || '';
     const bundlePath = appData
-      ? path.join(appData, 'Autodesk', 'ApplicationPlugins', 'KjlAutoCadBridge.bundle')
+      ? path.join(appData, 'Autodesk', 'ApplicationPlugins', 'KjlsmartplanBridge.bundle')
       : '';
     const manifestPath = bundlePath ? path.join(bundlePath, 'PackageContents.xml') : '';
     const contentsPath = bundlePath ? path.join(bundlePath, 'Contents') : '';
@@ -1847,18 +1886,16 @@ async function startServer() {
       );
     }
 
-    let activeSession: { url: string; token: string; dwg?: string; pid?: number; updatedAt?: string } | null = null;
-    if (isWindows && localAppData) {
-      const sessionFile = path.join(localAppData, 'KjlPlanIntelligence', 'bridge-session.json');
-      if (fs.existsSync(sessionFile)) {
-        try {
-          const rawSession = fs.readFileSync(sessionFile, 'utf-8').replace(/^\uFEFF/, '').trim();
-          activeSession = JSON.parse(rawSession);
-        } catch {
-          activeSession = null;
-        }
-      }
-    }
+    const validatedSession = readLocalBridgeSession();
+    const activeSession: {
+      url: string;
+      token: string;
+      dwg?: string;
+      pid?: number;
+      updatedAt?: string;
+      reachable?: boolean;
+      error?: string;
+    } | null = validatedSession ? { ...validatedSession } : null;
 
     return {
       isWindows,
@@ -1870,8 +1907,23 @@ async function startServer() {
     };
   }
 
-  app.get('/api/bridge/deploy-status', requireBearerAuth, (_req, res) => {
-    res.json(getWindowsBundleInfo());
+  app.get('/api/bridge/deploy-status', requireBearerAuth, async (_req, res) => {
+    const info = getWindowsBundleInfo();
+    if (info.activeSession) {
+      const probe = await callLocalAutoCadBridge<{
+        status?: string;
+        activeDocument?: string | null;
+      }>('GET', '/api/health', undefined, 1200);
+      info.activeSession.reachable = probe.reachable && probe.status === 200;
+      if (probe.data?.activeDocument && !info.activeSession.dwg) {
+        info.activeSession.dwg = probe.data.activeDocument;
+      }
+      if (!info.activeSession.reachable) {
+        info.activeSession.error =
+          probe.error || 'La session AutoCAD détectée ne répond plus (bridge-session.json obsolète).';
+      }
+    }
+    res.json(info);
   });
 
   app.post('/api/bridge/deploy', requireBearerAuth, (req, res) => {
@@ -1957,13 +2009,13 @@ async function startServer() {
             appData,
             'Autodesk',
             'ApplicationPlugins',
-            'KjlAutoCadBridge.bundle',
+            'KjlsmartplanBridge.bundle',
             'Contents',
             year,
-            'KjlAutoCadBridge.dll'
+            'Kjlsmartplanbridge.dll'
           )
         : '';
-      const distDll = path.join(__dirname, 'autocad-bridge', 'dist', `AutoCAD-${year}`, 'KjlAutoCadBridge.dll');
+      const distDll = path.join(__dirname, 'autocad-bridge', 'dist', `AutoCAD-${year}`, 'Kjlsmartplanbridge.dll');
       const dllPath = bundleDll && fs.existsSync(bundleDll)
         ? bundleDll
         : fs.existsSync(distDll)
