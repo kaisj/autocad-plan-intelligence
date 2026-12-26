@@ -76,6 +76,11 @@ export function isLoopbackHostname(hostname: string): boolean {
   return h === '127.0.0.1' || h === 'localhost' || h === '::1';
 }
 
+export function isLoopbackRemoteAddress(remoteAddress: string | undefined): boolean {
+  const addr = (remoteAddress || '').toLowerCase();
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
 function extractHostname(hostHeader: string | undefined): string {
   if (!hostHeader) return '';
   const trimmed = hostHeader.split(',')[0].trim();
