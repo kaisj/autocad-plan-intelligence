@@ -29,6 +29,7 @@ import {
   sanitizeFiniteNumber,
   sanitizeString,
   stripDangerousKeysDeep,
+  validateWindowsDwgPath,
   WsTicketStore,
 } from './src/server/security.ts';
 import { WorkspaceDiskStore } from './src/server/workspaceStore.ts';
@@ -73,6 +74,12 @@ const ALLOWED_DWG_IMPORT_DIRS = [
   ...(process.env.KJL_DWG_IMPORT_DIR ? [path.resolve(process.env.KJL_DWG_IMPORT_DIR)] : []),
 ];
 const MAX_DWG_BYTES = 20 * 1024 * 1024;
+// Upper bound for the DXF text returned (base64) by the Bridge DxfOut export
+// in the "Importer DWG via Bridge" flow. Larger drawings should use an
+// explicit outputPath on the Bridge instead of an inline returnContent.
+const MAX_DXF_VIA_BRIDGE_BYTES = 64 * 1024 * 1024;
+const BRIDGE_DEPLOY_HINT =
+  'Bridge AutoCAD trop ancien ou endpoint absent : fermez AutoCAD puis exécutez « npm run bridge:deploy » pour déployer la DLL à jour.';
 const PACKAGE_ALLOWED_EXTENSIONS = new Set([
   '.cs',
   '.csproj',
@@ -622,6 +629,7 @@ async function startServer() {
   app.use('/api/documents/import', importJsonParser);
   app.use('/api/local-workspace/import', importJsonParser);
   app.use('/api/cad/import-dwg', importJsonParser);
+  app.use('/api/cad/import-dwg-via-bridge', importJsonParser);
   app.use(express.json({ limit: '5mb' }));
 
   const server = http.createServer(app);
@@ -2430,6 +2438,163 @@ async function startServer() {
     res.json({ plan: merged, log, dwg: bridge.session?.dwg || merged.document.name });
   }));
 
+  // "Importer DWG via Bridge": ask the live AutoCAD Bridge to convert the active
+  // DWG (or a chosen .dwg file on the Windows workstation) into a temporary DXF
+  // via Database.DxfOut (POST /api/v1/document/open + /api/v1/document/export-dxf),
+  // then return the DXF (base64) so the browser can feed it to dxfParser.ts —
+  // preserving layers, texts, blocks, DWG handles and INSUNITS — and persist the
+  // resulting plan through the regular /api/documents/import flow.
+  app.post('/api/cad/import-dwg-via-bridge', sensitiveApiLimiter, requireBearerAuth, asyncHandler(async (req, res) => {
+    if (!isPlainObject(req.body)) {
+      res.status(400).json({ error: 'Invalid DWG-via-Bridge import payload.' });
+      return;
+    }
+    const { source: rawSource, sourcePath: rawSourcePath, openInAutoCad, readOnly } = req.body as {
+      source?: unknown;
+      sourcePath?: unknown;
+      openInAutoCad?: unknown;
+      readOnly?: unknown;
+    };
+
+    if (openInAutoCad !== undefined && typeof openInAutoCad !== 'boolean') {
+      res.status(400).json({ error: 'openInAutoCad must be a boolean.' });
+      return;
+    }
+    if (readOnly !== undefined && typeof readOnly !== 'boolean') {
+      res.status(400).json({ error: 'readOnly must be a boolean.' });
+      return;
+    }
+
+    const source =
+      rawSource === 'path' || (rawSource === undefined && typeof rawSourcePath === 'string' && rawSourcePath.trim())
+        ? 'path'
+        : rawSource === undefined || rawSource === 'active'
+          ? 'active'
+          : null;
+    if (!source) {
+      res.status(400).json({ error: 'source doit valoir "active" (DWG ouvert dans AutoCAD) ou "path" (fichier .dwg choisi).' });
+      return;
+    }
+
+    let confinedDwgPath: string | undefined;
+    if (source === 'path') {
+      const checked = validateWindowsDwgPath(rawSourcePath);
+      if (!checked.ok || !checked.resolvedPath) {
+        res.status(400).json({ error: checked.error || 'Chemin DWG invalide.' });
+        return;
+      }
+      confinedDwgPath = checked.resolvedPath;
+    }
+
+    if (process.platform !== 'win32') {
+      res.status(400).json({
+        error:
+          'L’import DWG via Bridge nécessite Windows avec AutoCAD et le serveur lancé en local (npm run dev). Sans AutoCAD Windows, importez un fichier .DXF ou .JSON depuis l’onglet Bridge.',
+      });
+      return;
+    }
+
+    const bridgeFailure = (status: number, error?: string) =>
+      res.status(502).json({
+        error:
+          status === 404
+            ? `${error ? `${error} ` : ''}${BRIDGE_DEPLOY_HINT}`
+            : error || `AutoCAD Bridge error (HTTP ${status}).`,
+      });
+
+    // Optional step: open (or activate) the chosen DWG inside AutoCAD first.
+    // Omitted by default: the file is read through a SideDatabase, leaving the
+    // user's current AutoCAD session untouched.
+    if (source === 'path' && openInAutoCad && confinedDwgPath) {
+      const opened = await callLocalAutoCadBridge(
+        'POST',
+        '/api/v1/document/open',
+        { path: confinedDwgPath, readOnly: readOnly ?? true },
+        60_000
+      );
+      if (!opened.reachable) {
+        res.status(opened.session ? 502 : 404).json({
+          error:
+            opened.error ||
+            'Aucune session AutoCAD active détectée. Ouvrez AutoCAD (STARTDASHBOARD) ou démarrez le Bridge.',
+        });
+        return;
+      }
+      if (opened.status !== 200) {
+        bridgeFailure(opened.status, opened.error);
+        return;
+      }
+    }
+
+    const exported = await callLocalAutoCadBridge<{
+      ok?: boolean;
+      exported?: boolean;
+      dxfBase64?: string;
+      fileName?: string;
+      activeDocument?: string | null;
+      path?: string;
+    }>(
+      'POST',
+      '/api/v1/document/export-dxf',
+      { source, sourcePath: confinedDwgPath, returnContent: true },
+      120_000
+    );
+    if (!exported.reachable) {
+      res.status(exported.session ? 502 : 404).json({
+        error:
+          exported.error ||
+          'Aucune session AutoCAD active détectée. Ouvrez AutoCAD avec un fichier .DWG (ou exécutez STARTDASHBOARD).',
+      });
+      return;
+    }
+    if (exported.status !== 200 || !exported.data?.dxfBase64) {
+      bridgeFailure(exported.status, exported.error);
+      return;
+    }
+
+    const dxfBase64 = exported.data.dxfBase64;
+    if (typeof dxfBase64 !== 'string' || !dxfBase64) {
+      res.status(502).json({ error: 'Le Bridge AutoCAD a renvoyé un DXF vide.' });
+      return;
+    }
+    const dxfBuffer = Buffer.from(dxfBase64, 'base64');
+    if (dxfBuffer.length === 0) {
+      res.status(502).json({ error: 'Le Bridge AutoCAD a renvoyé un DXF vide.' });
+      return;
+    }
+    if (dxfBuffer.length > MAX_DXF_VIA_BRIDGE_BYTES) {
+      res.status(413).json({
+        error:
+          `DXF exporté trop volumineux (${Math.round(dxfBuffer.length / (1024 * 1024))} Mo, maximum ${MAX_DXF_VIA_BRIDGE_BYTES / (1024 * 1024)} Mo). ` +
+          'Utilisez un plan plus léger ou exportez le DXF depuis AutoCAD puis importez le .DXF.',
+      });
+      return;
+    }
+    if (!dxfBuffer.includes(Buffer.from('ENTITIES', 'ascii'))) {
+      res.status(502).json({
+        error: 'Le contenu renvoyé par le Bridge ne ressemble pas à un DXF ASCII (section ENTITIES introuvable). Vérifiez que le DWG contient bien des entités.',
+      });
+      return;
+    }
+
+    const activeDocument = exported.data.activeDocument ?? null;
+    const fileName =
+      source === 'path' && confinedDwgPath
+        ? path.win32.basename(confinedDwgPath)
+        : exported.data.fileName ||
+          (activeDocument ? path.win32.basename(activeDocument) : '') ||
+          'plan-actif.dwg';
+
+    appendLog({
+      direction: 'AutoCAD → React',
+      action: 'DWG_DXF_EXPORTED_VIA_BRIDGE',
+      status: 'SUCCESS',
+      details: `Exported DXF via AutoCAD Bridge (Database.DxfOut) from "${fileName}" (${dxfBuffer.length} bytes) for client-side dxfParser import.`,
+    });
+
+    res.json({ dxfBase64, fileName, source, activeDocument, dxfBytes: dxfBuffer.length });
+  }));
+
   // Native .DWG file import via AutoCAD .bundle Bridge (POST /api/dwg/read) or headless accoreconsole.exe
   app.post('/api/cad/import-dwg', sensitiveApiLimiter, requireBearerAuth, asyncHandler(async (req, res) => {
     if (!isPlainObject(req.body)) {
@@ -2630,7 +2795,13 @@ async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        // Only relax Vite's dev-host check when HOST is explicitly bound
+        // (cloud/preview deployments); local Windows runs stay loopback-only
+        // and Express still enforces its own origin policy above.
+        allowedHosts: process.env.HOST ? true : undefined,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);

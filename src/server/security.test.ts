@@ -14,6 +14,7 @@ import {
   sanitizeDocId,
   stripDangerousKeysDeep,
   toNullProtoRecord,
+  validateWindowsDwgPath,
 } from './security.ts';
 
 type OriginRequest = Parameters<typeof isAllowedRequestOrigin>[0];
@@ -106,4 +107,38 @@ test('resolveConfinedFilePath confines imports to allowed directories', () => {
     fs.rmSync(base, { recursive: true, force: true });
     fs.rmSync(outside, { force: true });
   }
+});
+
+test('validateWindowsDwgPath accepts absolute drive and UNC .dwg paths', () => {
+  const drive = validateWindowsDwgPath('C:\\Plans\\Terminal_T1.dwg');
+  assert.equal(drive.ok, true);
+  assert.equal(drive.resolvedPath?.toLowerCase().endsWith('terminal_t1.dwg'), true);
+
+  const upper = validateWindowsDwgPath('D:\\Projets\\NIVEAU 2\\Plan.DWG');
+  assert.equal(upper.ok, true);
+
+  const unc = validateWindowsDwgPath('\\\\serveur\\partage\\Plans\\Terminal.dwg');
+  assert.equal(unc.ok, true);
+  assert.match(unc.resolvedPath ?? '', /^\\\\serveur\\partage\\/);
+});
+
+test('validateWindowsDwgPath rejects relative, wrong-extension and traversal paths', () => {
+  for (const bad of [
+    '',
+    '   ',
+    'Terminal.dwg',
+    'Plans\\Terminal.dwg',
+    'C:Terminal.dwg',
+    'C:\\Plans\\Terminal.dxf',
+    'C:\\Plans\\Terminal',
+    'C:\\Plans\\..\\Secret.dwg',
+    '\\\\serveur\\partage\\..\\Terminal.dwg',
+    42,
+    null,
+    undefined,
+  ]) {
+    assert.equal(validateWindowsDwgPath(bad).ok, false, String(bad));
+  }
+  assert.equal(validateWindowsDwgPath('C:\\Plans\\Ta\0b.dwg').ok, false);
+  assert.equal(validateWindowsDwgPath(`C:\\${'a'.repeat(1100)}.dwg`).ok, false);
 });

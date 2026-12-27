@@ -89,6 +89,22 @@ npm run dist:win
 
 L’interface sépare strictement **l’import CAD natif (`.DWG` / `.DXF`)** de **l’échange `.JSON` (Contrat IR v1.0)** dans l’onglet **Bridge & Technique** :
 
+### Méthode A0 — Bouton « Importer DWG via Bridge » (gestionnaire de plans, conversion DXF via `DxfOut`)
+
+C’est le flux recommandé lorsque **AutoCAD est connecté sous Windows** : le bouton **Importer DWG via Bridge** (dans le gestionnaire de plans, à côté du sélecteur de document, et dans l’onglet Bridge) ouvre une modale permettant de choisir :
+
+- **DWG actif dans AutoCAD** : le Bridge exporte le document ouvert (`MdiActiveDocument`) via `Database.DxfOut` ;
+- **Fichier `.dwg` choisi** : saisissez le chemin absolu sur le poste AutoCAD (ex. `C:\Plans\Terminal_T1.dwg`). Le fichier est lu via une `SideDatabase` (`ReadDwgFile` + `DxfOut`) **sans ouvrir** AutoCAD ; l’option *« Ouvrir aussi le DWG dans AutoCAD »* appelle d’abord `POST /api/v1/document/open` (lecture seule par défaut).
+
+Le DXF temporaire (haute précision, `precision = 16`, version courante) est renvoyé au navigateur puis injecté automatiquement dans l’analyseur existant (`src/cad/dxfParser.ts`) : **calques, textes, blocs, poignées DWG et unités (`$INSUNITS`) sont conservés**, puis le plan est activé/persisté comme un import DXF classique.
+
+| Étape | Endpoint Bridge (C#) | Endpoint serveur (workspace) |
+| --- | --- | --- |
+| Ouvrir / activer un DWG (optionnel) | `POST /api/v1/document/open` `{ path, readOnly }` | (via l’étape suivante) |
+| Exporter en DXF temporaire | `POST /api/v1/document/export-dxf` `{ source: "active"\|"path", sourcePath?, outputPath?, returnContent: true, precision? }` | `POST /api/cad/import-dwg-via-bridge` `{ source, sourcePath?, openInAutoCad?, readOnly? }` → `{ dxfBase64, fileName, dxfBytes }` |
+
+Notes : sans `returnContent`, le Bridge écrit simplement le DXF à `outputPath` sur le poste Windows. Le retour inline est limité à 64 Mo de DXF. **Sans AutoCAD Windows** (navigateur seul ou serveur Linux), le `.dwg` binaire reste illisible : utilisez la Méthode B (`.DXF`) — ou un convertisseur externe (ODA File Converter / LibreDWG) avant l’import. Après mise à jour du code C#, redéployez la DLL (`npm run bridge:deploy`, AutoCAD fermé).
+
 ### Méthode A — Importer un fichier `.DWG` natif (via Bridge DLL `.bundle`)
 1. Assurez-vous d’avoir déployé le plugin AutoCAD une fois via `npm run bridge:deploy` (ou le bouton **Déployer dans AutoCAD**).
 2. Dans **Bridge & Technique → Import CAD natif (.DWG AutoCAD Bridge & .DXF)** :

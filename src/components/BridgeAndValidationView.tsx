@@ -7,6 +7,7 @@ import {
   FolderArchive,
   Layers,
   Play,
+  PlugZap,
   Printer,
   RefreshCw,
   Rocket,
@@ -55,6 +56,8 @@ interface BridgeAndValidationViewProps {
   onDownloadZipPackage: () => Promise<void>;
   onTriggerExternalCadEvent: (uuid: string) => Promise<void>;
   onOpenPrintPdf: () => void;
+  /** Opens the "Importer DWG via Bridge" modal (DxfOut -> dxfParser flow). */
+  onOpenDwgBridgeImport?: () => void;
 }
 
 function fileToBase64(file: File): Promise<string> {
@@ -95,6 +98,7 @@ export function BridgeAndValidationView({
   onDownloadZipPackage,
   onTriggerExternalCadEvent,
   onOpenPrintPdf,
+  onOpenDwgBridgeImport,
 }: BridgeAndValidationViewProps) {
   const dwgFileInputRef = useRef<HTMLInputElement | null>(null);
   const dxfFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1044,11 +1048,25 @@ export function BridgeAndValidationView({
               </div>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
                 {lang === 'fr'
-                  ? 'Le format .DWG est lu nativement par la DLL .bundle (AutoCAD ouvert ou accoreconsole.exe). Le format .DXF ASCII est analysé sans AutoCAD.'
-                  : 'Binary .DWG files are decoded natively via the .bundle DLL (live AutoCAD or accoreconsole.exe). ASCII .DXF files are parsed standalone.'}
+                  ? 'Le format .DWG est lu nativement par la DLL .bundle (AutoCAD ouvert ou accoreconsole.exe). « Importer DWG via Bridge » convertit le DWG actif (ou un fichier choisi) en DXF temporaire via Database.DxfOut puis l’analyse immédiatement (calques, textes, poignées et unités conservés). Le format .DXF ASCII est analysé sans AutoCAD.'
+                  : 'Binary .DWG files are decoded natively via the .bundle DLL (live AutoCAD or accoreconsole.exe). "Import DWG via Bridge" converts the active DWG (or a chosen file) into a temporary DXF via Database.DxfOut and parses it immediately (layers, texts, handles and units preserved). ASCII .DXF files are parsed standalone.'}
               </p>
 
               <div className="flex flex-wrap gap-2">
+                {onOpenDwgBridgeImport && (
+                  <button
+                    type="button"
+                    disabled={importingDwg || readingActiveDwg}
+                    onClick={onOpenDwgBridgeImport}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded bg-slate-900 dark:bg-sky-600 hover:bg-slate-800 dark:hover:bg-sky-500 text-white text-xs font-medium disabled:opacity-50 cursor-pointer"
+                  >
+                    <PlugZap className="w-3.5 h-3.5" />
+                    <span>
+                      {lang === 'fr' ? 'Importer DWG via Bridge' : 'Import DWG via Bridge'}
+                    </span>
+                  </button>
+                )}
+
                 <input
                   ref={dwgFileInputRef}
                   type="file"

@@ -49,9 +49,34 @@ export interface LocalBridgeHealthResult {
   bridgeActive?: boolean;
   activeDocument?: string | null;
   safetyMode?: SyncMode;
+  capabilities?: string[];
   authValid?: boolean;
   error?: string;
 }
+
+/** Options for the "Importer DWG via Bridge" DXF round-trip export. */
+export interface ImportDwgViaBridgeOptions {
+  /** "active" = DWG currently open in AutoCAD; "path" = .dwg file on the Windows workstation. */
+  source: 'active' | 'path';
+  /** Absolute Windows path to the .dwg file (required when source is "path"). */
+  sourcePath?: string;
+  /** Open/activate the file in AutoCAD first (path mode only, leaves session untouched by default). */
+  openInAutoCad?: boolean;
+  /** Open read-only in AutoCAD (default true, path mode with openInAutoCad). */
+  readOnly?: boolean;
+}
+
+/** DXF produced by the Bridge (Database.DxfOut), ready for dxfParser.ts. */
+export interface DwgViaBridgeExport {
+  dxfBase64: string;
+  fileName: string;
+  source: 'active' | 'path';
+  activeDocument: string | null;
+  dxfBytes?: number;
+}
+
+const BRIDGE_DEPLOY_HINT_CLIENT =
+  'Bridge AutoCAD trop ancien ou endpoint absent : fermez AutoCAD puis exécutez « npm run bridge:deploy » pour déployer la DLL à jour.';
 
 export interface BridgeEndpointConfig {
   mode: 'workspace' | 'local-autocad' | 'offline';
@@ -226,6 +251,7 @@ export class BridgeApiClient {
         bridgeActive?: boolean;
         activeDocument?: string | null;
         safetyMode?: SyncMode;
+        capabilities?: string[];
         error?: string;
       };
       if (!healthRes.ok) {
@@ -235,6 +261,10 @@ export class BridgeApiClient {
           error: healthData.error || `HTTP ${healthRes.status} on /api/health`,
         };
       }
+
+      const capabilities = Array.isArray(healthData.capabilities)
+        ? (healthData.capabilities as string[])
+        : undefined;
 
       if (token) {
         const authRes = await fetch(`${baseUrl}/api/sync-status`, {
@@ -271,6 +301,7 @@ export class BridgeApiClient {
         bridgeActive: healthData.bridgeActive,
         activeDocument: healthData.activeDocument ?? null,
         safetyMode: healthData.safetyMode,
+        capabilities,
         authValid: token ? true : undefined,
       };
     } catch (err) {
@@ -708,6 +739,99 @@ export class BridgeApiClient {
       throw new Error(data.error || 'Failed to read open .DWG from AutoCAD.');
     }
     return data;
+  }
+
+  /**
+   * "Importer DWG via Bridge": asks the live AutoCAD Bridge to convert the
+   * active DWG (or a chosen .dwg file) into a temporary DXF via
+   * Database.DxfOut and returns its content (base64) so the caller can feed
+   * it to dxfParser.ts. In workspace mode the Express server proxies to the
+   * loopback Bridge session; in local-autocad mode the browser calls the
+   * Bridge directly (/api/v1/document/open then /api/v1/document/export-dxf).
+   */
+  async exportDwgViaBridge(options: ImportDwgViaBridgeOptions): Promise<DwgViaBridgeExport> {
+    const body = {
+      source: options.source,
+      sourcePath: options.sourcePath,
+      openInAutoCad: options.openInAutoCad ?? false,
+      readOnly: options.readOnly ?? true,
+    };
+
+    if (this.config.mode === 'workspace') {
+      await this.ensureWorkspaceToken();
+      const res = await fetch('/api/cad/import-dwg-via-bridge', {
+        method: 'POST',
+        headers: this.workspaceHeaders(),
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(150_000),
+      });
+      const data = (await res.json().catch(() => ({}))) as DwgViaBridgeExport & { error?: string };
+      if (!res.ok || !data.dxfBase64) {
+        throw new Error(data.error || `Export DXF via Bridge échoué (HTTP ${res.status}).`);
+      }
+      return data;
+    }
+
+    if (this.config.mode === 'local-autocad') {
+      const baseUrl = this.config.baseUrl.replace(/\/+$/, '');
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (this.config.token) headers['Authorization'] = `Bearer ${this.config.token}`;
+
+      const callBridge = async (path: string, payload: unknown, timeoutMs: number) => {
+        const res = await fetch(`${baseUrl}${path}`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        const data = (await res.json().catch(() => ({}))) as Record<string, unknown> & { error?: string };
+        if (!res.ok) {
+          throw new Error(
+            res.status === 404
+              ? `${data.error || `Endpoint ${path} introuvable (HTTP 404).`} ${BRIDGE_DEPLOY_HINT_CLIENT}`
+              : data.error || `Bridge AutoCAD HTTP ${res.status} sur ${path}.`
+          );
+        }
+        return data;
+      };
+
+      if (options.source === 'path' && options.openInAutoCad) {
+        await callBridge('/api/v1/document/open', {
+          path: options.sourcePath,
+          readOnly: options.readOnly ?? true,
+        }, 60_000);
+      }
+
+      const exported = await callBridge('/api/v1/document/export-dxf', {
+        source: options.source,
+        sourcePath: options.sourcePath,
+        returnContent: true,
+      }, 120_000);
+
+      const dxfBase64 = exported.dxfBase64 as string | undefined;
+      if (!dxfBase64) {
+        throw new Error(
+          'Le Bridge AutoCAD n\u2019a renvoyé aucun contenu DXF (returnContent). Vérifiez que la DLL déployée prend en charge /api/v1/document/export-dxf.'
+        );
+      }
+      const activeDocument = (exported.activeDocument as string | null | undefined) ?? null;
+      const fileName =
+        (exported.fileName as string | undefined) ||
+        activeDocument?.split(/[\\/]/).pop() ||
+        options.sourcePath?.split(/[\\/]/).pop() ||
+        'plan-actif.dwg';
+      return {
+        dxfBase64,
+        fileName,
+        source: options.source,
+        activeDocument,
+        dxfBytes: exported.dxfBytes as number | undefined,
+      };
+    }
+
+    throw new Error(
+      'Importer un DWG via Bridge nécessite une connexion Bridge active (workspace local Windows ou AutoCAD .NET direct). Connectez le Bridge dans l\u2019onglet « Bridge & Technique », ou importez un fichier .DXF.'
+    );
   }
 
   async getSnapshots(documentId?: string): Promise<PlanSnapshotSummary[]> {

@@ -60,6 +60,16 @@ dotnet build autocad-bridge/src/KjlAutoCadBridge.csproj -c Release -f net48 -p:A
 | `EXPORTSELECTEDJSON` | Prompts to select Lines, Arcs, Polylines, Circles, or Text and exports WCS/unit-normalized IR JSON (`*.selection.ir.json`) |
 | `VALIDATEDASH` | Runs extraction diagnostics and reports area, unit, and boundary warnings |
 
+## HTTP API — DWG import endpoints
+
+| Endpoint | Description |
+|---|---|
+| `POST /api/v1/document/open` | Opens a `.dwg` in AutoCAD (activates it if already open). Body: `{ "path": "C:\\Plans\\Terminal.dwg", "readOnly": true }`. Returns `{ ok, opened, alreadyOpen, document: { name, path } }`. |
+| `POST /api/v1/document/export-dxf` | Serializes a DWG database to DXF via `Database.DxfOut` (precision 16, current version). Body: `{ "source": "active" }` for the `MdiActiveDocument`, or `{ "source": "path", "sourcePath": "C:\\Plans\\Terminal.dwg" }` to read the file through a `SideDatabase` (`ReadDwgFile`) without touching the session. Optional `outputPath` writes the DXF to disk; `returnContent: true` additionally returns the DXF as base64 (`dxfBase64`, limit 64 MB) so the web app can feed it to `dxfParser.ts` (layers, texts, blocks, DWG handles and `$INSUNITS` preserved). |
+| `POST /api/dwg/read` | Native IR extraction of a DWG (SideDatabase -> Schema v1.0 plan JSON). |
+
+These endpoints power the dashboard's **Importer DWG via Bridge** button (plan manager). All require the loopback Bearer session token. `/api/health` advertises them in its `capabilities` array. Redeploy after pulling (`npm run bridge:deploy` with AutoCAD closed).
+
 ## Formal Intermediate Representation Schema
 
 The C# plugin outputs conform to `schema/kjl-cad-ir.schema.json` (JSON Schema Draft 2020-12), preserving IEEE-754 double-precision coordinates, WCS/UCS/OCS coordinate frames, explicit `$INSUNITS` conversion factors, AutoCAD Handles, and persistent Extension Dictionary UUIDs.
