@@ -68,7 +68,7 @@ dotnet build autocad-bridge/src/KjlAutoCadBridge.csproj -c Release -f net48 -p:A
 | `POST /api/v1/document/export-dxf` | Serializes a DWG database to DXF via `Database.DxfOut` (precision 16, current version). Body: `{ "source": "active" }` for the `MdiActiveDocument`, or `{ "source": "path", "sourcePath": "C:\\Plans\\Terminal.dwg" }` to read the file through a `SideDatabase` (`ReadDwgFile`) without touching the session. Optional `outputPath` writes the DXF to disk; `returnContent: true` additionally returns the DXF as base64 (`dxfBase64`, limit 64 MB) so the web app can feed it to `dxfParser.ts` (layers, texts, blocks, DWG handles and `$INSUNITS` preserved). |
 | `POST /api/dwg/read` | Native IR extraction of a DWG (SideDatabase -> Schema v1.0 plan JSON). |
 
-These endpoints power the dashboard's **Importer DWG via Bridge** button (plan manager). All require the loopback Bearer session token. `/api/health` advertises them in its `capabilities` array. Redeploy after pulling (`npm run bridge:deploy` with AutoCAD closed).
+These endpoints power the dashboard's single **Import Drawing** button (plan manager; DWG & DXF). All require the loopback Bearer session token. `/api/health` advertises them in its `capabilities` array. Redeploy after pulling (`npm run bridge:deploy` with AutoCAD closed).
 
 ## Formal Intermediate Representation Schema
 
