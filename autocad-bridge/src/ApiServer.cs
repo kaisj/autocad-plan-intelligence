@@ -9,6 +9,8 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Autodesk.AutoCAD.ApplicationServices;
+using Autodesk.AutoCAD.DatabaseServices;
 
 namespace Kjl.AutoCadBridge
 {
@@ -266,7 +268,8 @@ namespace Kjl.AutoCadBridge
                         bridge = "Kjlsmartplanbridge",
                         bridgeActive = _syncManager.BridgeActive,
                         activeDocument = _docManager.ActiveDocument?.Name,
-                        safetyMode = _syncManager.SafetyMode.ToString()
+                        safetyMode = _syncManager.SafetyMode.ToString(),
+                        capabilities = new[] { "document.open", "document.export-dxf", "dwg.read", "plan.extract" }
                     });
                     return;
                 }
@@ -483,6 +486,210 @@ namespace Kjl.AutoCadBridge
                     return;
                 }
 
+                // "Importer DWG via Bridge" (step 1, optional): open a .dwg file in
+                // AutoCAD (or activate it if already open). Loopback + Bearer token
+                // required (handled above); path is a local Windows path.
+                if (req.HttpMethod == "POST" && path == "/api/v1/document/open")
+                {
+                    using var reader = new StreamReader(req.InputStream, Encoding.UTF8);
+                    string body = await reader.ReadToEndAsync();
+                    var payload = JsonSerializer.Deserialize<OpenDocumentRequest>(body, JsonOpts);
+                    if (payload == null || string.IsNullOrWhiteSpace(payload.Path))
+                    {
+                        await WriteJsonAsync(res, 400, new { error = "Chemin DWG absolu requis (ex : C:\\Plans\\Terminal.dwg)." });
+                        return;
+                    }
+
+                    string fullPath;
+                    try
+                    {
+                        fullPath = ValidateBridgeDwgPath(payload.Path);
+                    }
+                    catch (ArgumentException ex)
+                    {
+                        await WriteJsonAsync(res, 400, new { error = ex.Message });
+                        return;
+                    }
+                    if (!File.Exists(fullPath))
+                    {
+                        await WriteJsonAsync(res, 404, new { error = "Fichier DWG introuvable : " + fullPath });
+                        return;
+                    }
+
+                    bool readOnly = payload.ReadOnly;
+                    var result = await _docManager.RunInAcadContextAsync(_ =>
+                    {
+                        foreach (Document openDoc in Application.DocumentManager)
+                        {
+                            if (openDoc != null && string.Equals(openDoc.Name, fullPath, StringComparison.OrdinalIgnoreCase))
+                            {
+                                try { Application.DocumentManager.MdiActiveDocument = openDoc; } catch { /* best effort under read lock */ }
+                                return (opened: false, alreadyOpen: true, name: Path.GetFileName(openDoc.Name), docPath: openDoc.Name);
+                            }
+                        }
+
+                        Document opened = Application.DocumentManager.Open(fullPath, readOnly);
+                        return (opened: true, alreadyOpen: false, name: Path.GetFileName(opened.Name), docPath: opened.Name);
+                    }, timeoutMs: 60000);
+
+                    WriteSessionDiscoveryFile(_activePort, _sessionToken);
+                    await WriteJsonAsync(res, 200, new
+                    {
+                        ok = true,
+                        opened = result.opened,
+                        alreadyOpen = result.alreadyOpen,
+                        document = new { name = result.name, path = result.docPath }
+                    });
+                    return;
+                }
+
+                // "Importer DWG via Bridge" (step 2): serialize a DWG database to DXF
+                // with Database.DxfOut (high precision). Source is either the active
+                // document or a .dwg file read through a SideDatabase
+                // (ReadDwgFile + DxfOut, session untouched). With returnContent the
+                // DXF bytes are returned base64 so the web app can feed dxfParser.ts
+                // (layers, texts, blocks, DWG handles and $INSUNITS preserved);
+                // otherwise the DXF is left at outputPath on this workstation.
+                if (req.HttpMethod == "POST" && path == "/api/v1/document/export-dxf")
+                {
+                    using var reader = new StreamReader(req.InputStream, Encoding.UTF8);
+                    string body = await reader.ReadToEndAsync();
+                    var payload = JsonSerializer.Deserialize<ExportDxfRequest>(body, JsonOpts);
+                    if (payload == null)
+                    {
+                        await WriteJsonAsync(res, 400, new { error = "Invalid export-dxf payload." });
+                        return;
+                    }
+
+                    string source = (payload.Source ?? "").Trim().ToLowerInvariant();
+                    if (string.IsNullOrEmpty(source))
+                    {
+                        source = string.IsNullOrWhiteSpace(payload.SourcePath) ? "active" : "path";
+                    }
+                    if (source != "active" && source != "path")
+                    {
+                        await WriteJsonAsync(res, 400, new { error = "source doit valoir \"active\" ou \"path\"." });
+                        return;
+                    }
+
+                    string? sourcePath = null;
+                    if (source == "path")
+                    {
+                        try
+                        {
+                            sourcePath = ValidateBridgeDwgPath(payload.SourcePath);
+                        }
+                        catch (ArgumentException ex)
+                        {
+                            await WriteJsonAsync(res, 400, new { error = ex.Message });
+                            return;
+                        }
+                        if (!File.Exists(sourcePath))
+                        {
+                            await WriteJsonAsync(res, 404, new { error = "Fichier DWG introuvable : " + sourcePath });
+                            return;
+                        }
+                    }
+
+                    string outputPath;
+                    bool tempCreated = false;
+                    if (!string.IsNullOrWhiteSpace(payload.OutputPath))
+                    {
+                        outputPath = Path.GetFullPath(payload.OutputPath.Trim());
+                        if (!outputPath.EndsWith(".dxf", StringComparison.OrdinalIgnoreCase))
+                        {
+                            await WriteJsonAsync(res, 400, new { error = "outputPath doit se terminer par .dxf : " + outputPath });
+                            return;
+                        }
+                        string? parentDir = Path.GetDirectoryName(outputPath);
+                        if (string.IsNullOrEmpty(parentDir) || !Directory.Exists(parentDir))
+                        {
+                            await WriteJsonAsync(res, 400, new { error = "Dossier de destination DXF introuvable : " + parentDir });
+                            return;
+                        }
+                    }
+                    else
+                    {
+                        string stem = source == "path" && sourcePath != null
+                            ? Path.GetFileNameWithoutExtension(sourcePath)
+                            : "actif";
+                        outputPath = Path.Combine(Path.GetTempPath(), $"kjl-{Guid.NewGuid():N}-{stem}.dxf");
+                        tempCreated = true;
+                    }
+
+                    int precision = Math.Min(16, Math.Max(0, payload.Precision ?? 16));
+                    string? exportSourcePath = sourcePath;
+                    string exportOutputPath = outputPath;
+                    try
+                    {
+                        var result = await _docManager.RunInAcadContextAsync(doc =>
+                        {
+                            string activeName = doc != null ? doc.Name : "";
+                            string fileName;
+                            if (source == "path")
+                            {
+                                using var sideDb = new Database(false, true);
+                                try
+                                {
+                                    sideDb.ReadDwgFile(exportSourcePath!, FileOpenMode.OpenForReadAndAllShare, true, "");
+                                    sideDb.DxfOut(exportOutputPath, precision, DwgVersion.Current);
+                                }
+                                finally
+                                {
+                                    try { sideDb.CloseInput(true); } catch { }
+                                }
+                                fileName = Path.GetFileName(exportSourcePath!);
+                            }
+                            else
+                            {
+                                if (doc == null)
+                                {
+                                    throw new InvalidOperationException("Aucun document AutoCAD actif. Ouvrez un fichier .dwg dans AutoCAD (STARTDASHBOARD).");
+                                }
+                                doc.Database.DxfOut(exportOutputPath, precision, DwgVersion.Current);
+                                fileName = string.IsNullOrWhiteSpace(doc.Name) ? "plan-actif.dwg" : Path.GetFileName(doc.Name);
+                            }
+                            return (fileName, activeName);
+                        }, timeoutMs: 120000);
+
+                        long dxfBytes = new FileInfo(exportOutputPath).Length;
+                        if (payload.ReturnContent && dxfBytes > MaxDxfReturnBytes)
+                        {
+                            await WriteJsonAsync(res, 413, new
+                            {
+                                error = $"DXF exporté trop volumineux pour un retour inline ({dxfBytes} octets, maximum {MaxDxfReturnBytes}). Précisez outputPath pour écrire le DXF sur le disque."
+                            });
+                            return;
+                        }
+
+                        string? dxfBase64 = payload.ReturnContent
+                            ? Convert.ToBase64String(File.ReadAllBytes(exportOutputPath))
+                            : null;
+
+                        await WriteJsonAsync(res, 200, new
+                        {
+                            ok = true,
+                            exported = true,
+                            simulated = false,
+                            simulation = false,
+                            source,
+                            fileName = result.fileName,
+                            activeDocument = string.IsNullOrWhiteSpace(result.activeName) ? null : result.activeName,
+                            path = exportOutputPath,
+                            dxfBytes,
+                            dxfBase64
+                        });
+                    }
+                    finally
+                    {
+                        if (tempCreated && File.Exists(exportOutputPath))
+                        {
+                            try { File.Delete(exportOutputPath); } catch { }
+                        }
+                    }
+                    return;
+                }
+
                 if (req.HttpMethod == "GET" && path == "/api/diagnostics")
                 {
                     await WriteJsonAsync(res, 200, _logger.Entries);
@@ -517,6 +724,38 @@ namespace Kjl.AutoCadBridge
             public string? FileName { get; set; }
             public string? Base64 { get; set; }
             public string? FilePath { get; set; }
+        }
+
+        private class OpenDocumentRequest
+        {
+            public string? Path { get; set; }
+            public bool ReadOnly { get; set; } = true;
+        }
+
+        private class ExportDxfRequest
+        {
+            public string? Source { get; set; }
+            public string? SourcePath { get; set; }
+            public string? OutputPath { get; set; }
+            public bool ReturnContent { get; set; }
+            public int? Precision { get; set; }
+        }
+
+        // DXF inline (base64) return limit; mirrors MAX_DXF_VIA_BRIDGE_BYTES on the server.
+        private const long MaxDxfReturnBytes = 64L * 1024 * 1024;
+
+        private static string ValidateBridgeDwgPath(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                throw new ArgumentException("Chemin DWG absolu requis (ex : C:\\Plans\\Terminal.dwg).");
+            }
+            string fullPath = Path.GetFullPath(raw.Trim());
+            if (!fullPath.EndsWith(".dwg", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ArgumentException("Un fichier .dwg est requis : " + fullPath);
+            }
+            return fullPath;
         }
 
         private class PatchMetadataRequest

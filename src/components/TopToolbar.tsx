@@ -1,4 +1,4 @@
-import { Moon, RefreshCw, SlidersHorizontal, Sun } from 'lucide-react';
+import { Moon, RefreshCw, SlidersHorizontal, Sun, Upload } from 'lucide-react';
 import { t, type AppLanguage } from '../i18n/translations';
 import type { DocumentSummary } from '../services/bridgeClient';
 import type { SyncMode } from '../types/cad';
@@ -24,6 +24,8 @@ interface TopToolbarProps {
   darkMode: boolean;
   onToggleDarkMode: () => void;
   onOpenCustomizer: () => void;
+  /** Opens the unified "Import Drawing" modal (DWG & DXF, one button). */
+  onOpenImportDrawing: () => void;
 }
 
 export function TopToolbar({
@@ -45,6 +47,7 @@ export function TopToolbar({
   darkMode,
   onToggleDarkMode,
   onOpenCustomizer,
+  onOpenImportDrawing,
 }: TopToolbarProps) {
   const navItems: Array<{ id: WorkspaceTab; label: string; count?: number }> = [
     { id: 'plan', label: t(lang, 'tabPlan') },
@@ -81,6 +84,17 @@ export function TopToolbar({
             ))
           )}
         </select>
+
+        {/* Plan manager: single "Import Drawing" entry point (DWG via Bridge & DXF) */}
+        <button
+          type="button"
+          onClick={onOpenImportDrawing}
+          title={t(lang, 'importDrawing')}
+          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-sky-300 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/60 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          <Upload className="w-3.5 h-3.5 shrink-0" />
+          <span className="hidden xl:inline">{t(lang, 'importDrawing')}</span>
+        </button>
       </div>
 
       {/* Navigation Tabs */}

@@ -220,6 +220,54 @@ export function resolveConfinedFilePath(
   };
 }
 
+/**
+ * Validates an absolute Windows .dwg path typed by the local user for the
+ * "Importer DWG via Bridge" flow (server.ts -> AutoCAD Bridge export-dxf).
+ *
+ * Unlike resolveConfinedFilePath, the file lives on the Windows workstation
+ * running AutoCAD (not in the server sandbox), so it cannot be confined to
+ * .kjl-data/imports. The actual filesystem access is still performed by the
+ * token-authenticated loopback Bridge, which re-validates the path. This
+ * check guarantees the value is a well-formed absolute drive/UNC path to a
+ * .dwg file, without traversal segments or control characters.
+ */
+export function validateWindowsDwgPath(raw: unknown): {
+  ok: boolean;
+  resolvedPath?: string;
+  error?: string;
+} {
+  const fail = (error: string) => ({ ok: false, error });
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return fail('Chemin DWG requis (ex : C:\\Plans\\Terminal.dwg).');
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length > 1024) {
+    return fail('Chemin DWG trop long (1024 caractères maximum).');
+  }
+  // eslint-disable-next-line no-control-regex
+  if (/[\0-\x1F\x7F]/.test(trimmed)) {
+    return fail('Chemin DWG invalide (caractères de contrôle interdits).');
+  }
+  const ext = path.win32.extname(trimmed).toLowerCase();
+  if (ext !== '.dwg') {
+    return fail(`Extension non autorisée : un fichier .dwg est requis (reçu : ${ext || 'aucune'}).`);
+  }
+  const isDriveAbsolute = /^[A-Za-z]:[\\/]/.test(trimmed);
+  const isUncAbsolute = /^\\\\[^\\/]+[\\/][^\\/]+[\\/]/.test(trimmed);
+  if (!isDriveAbsolute && !isUncAbsolute) {
+    return fail('Chemin DWG absolu requis (ex : C:\\Plans\\Terminal.dwg ou \\\\serveur\\partage\\Terminal.dwg).');
+  }
+  const segments = trimmed.split(/[\\/]+/).filter(Boolean);
+  if (segments.some((segment) => segment === '..')) {
+    return fail('Chemin DWG invalide (segment ".." interdit).');
+  }
+  const normalized = path.win32.normalize(trimmed);
+  if (!normalized.toLowerCase().endsWith('.dwg')) {
+    return fail('Chemin DWG invalide après normalisation.');
+  }
+  return { ok: true, resolvedPath: normalized };
+}
+
 export class WsTicketStore {
   private readonly tickets = new Map<string, number>();
   private readonly ttlMs: number;

@@ -10,6 +10,7 @@ import { BottomDiagnosticsDrawer } from './components/BottomDiagnosticsDrawer';
 import { BridgeAndValidationView } from './components/BridgeAndValidationView';
 import { ConflictResolutionModal } from './components/ConflictResolutionModal';
 import { DetectionAndLotsView } from './components/DetectionAndLotsView';
+import { ImportDrawingModal } from './components/ImportDrawingModal';
 import { LayerAndFilterSidebar } from './components/LayerAndFilterSidebar';
 import { PrintPdfModal } from './components/PrintPdfModal';
 import { SvgPlanViewer } from './components/SvgPlanViewer';
@@ -68,6 +69,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('plan');
   const [customizerOpen, setCustomizerOpen] = useState(false);
   const [printPdfOpen, setPrintPdfOpen] = useState(false);
+  const [importDrawingOpen, setImportDrawingOpen] = useState(false);
 
   const [plan, setPlan] = useState<PlanDocument>(() => buildCurbsideArrangementPlan());
   const [documents, setDocuments] = useState<DocumentSummary[]>([]);
@@ -965,6 +967,7 @@ export default function App() {
         darkMode={prefs.darkMode}
         onToggleDarkMode={() => handleUpdatePrefs({ darkMode: !prefs.darkMode })}
         onOpenCustomizer={() => setCustomizerOpen(true)}
+        onOpenImportDrawing={() => setImportDrawingOpen(true)}
       />
 
       {saveFeedback && (activeTab !== 'plan' || selectedZones.length !== 1) && (
@@ -1187,6 +1190,7 @@ export default function App() {
             }
           }}
           onOpenPrintPdf={() => setPrintPdfOpen(true)}
+          onOpenImportDrawing={() => setImportDrawingOpen(true)}
         />
       )}
 
@@ -1195,6 +1199,15 @@ export default function App() {
         plan={plan}
         diagnostics={plan.diagnostics}
         syncLogs={syncLogs}
+      />
+
+      <ImportDrawingModal
+        open={importDrawingOpen}
+        lang={prefs.language}
+        bridgeMode={bridgeMode}
+        onClose={() => setImportDrawingOpen(false)}
+        onImportPlan={handleImportPlan}
+        onServerPlanActivated={handleServerPlanActivated}
       />
 
       <VisualCustomizerModal

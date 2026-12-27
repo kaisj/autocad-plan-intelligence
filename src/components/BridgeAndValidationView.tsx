@@ -15,7 +15,6 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react';
-import { parseDxfToPlanDocument } from '../cad/dxfParser';
 import {
   type GeometryValidationCase,
   runGeometryValidationSuite,
@@ -55,23 +54,8 @@ interface BridgeAndValidationViewProps {
   onDownloadZipPackage: () => Promise<void>;
   onTriggerExternalCadEvent: (uuid: string) => Promise<void>;
   onOpenPrintPdf: () => void;
-}
-
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = reader.result;
-      if (typeof result !== 'string') {
-        reject(new Error('Failed to encode file as base64.'));
-        return;
-      }
-      const commaIdx = result.indexOf(',');
-      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
-    };
-    reader.onerror = () => reject(reader.error || new Error('FileReader error.'));
-    reader.readAsDataURL(file);
-  });
+  /** Opens the unified "Import Drawing" modal (DWG & DXF). */
+  onOpenImportDrawing?: () => void;
 }
 
 export function BridgeAndValidationView({
@@ -95,9 +79,8 @@ export function BridgeAndValidationView({
   onDownloadZipPackage,
   onTriggerExternalCadEvent,
   onOpenPrintPdf,
+  onOpenImportDrawing,
 }: BridgeAndValidationViewProps) {
-  const dwgFileInputRef = useRef<HTMLInputElement | null>(null);
-  const dxfFileInputRef = useRef<HTMLInputElement | null>(null);
   const jsonFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [urlInput, setUrlInput] = useState(localBridgeUrl || 'http://127.0.0.1:5080');
@@ -105,16 +88,10 @@ export function BridgeAndValidationView({
   const [validationResults, setValidationResults] = useState<GeometryValidationCase[]>(() =>
     runGeometryValidationSuite()
   );
-  const [cadImportStatus, setCadImportStatus] = useState<{
-    type: 'success' | 'error';
-    message: string;
-  } | null>(null);
   const [jsonImportStatus, setJsonImportStatus] = useState<{
     type: 'success' | 'error';
     message: string;
   } | null>(null);
-  const [importingDwg, setImportingDwg] = useState(false);
-  const [readingActiveDwg, setReadingActiveDwg] = useState(false);
   const [downloadingZip, setDownloadingZip] = useState(false);
   const [selectedTestZoneUuid, setSelectedTestZoneUuid] = useState(
     plan.zones[0]?.uuid ?? ''
@@ -204,104 +181,6 @@ export function BridgeAndValidationView({
     () => validationResults.filter((r) => r.passed).length,
     [validationResults]
   );
-
-  const handleDwgUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (!file.name.toLowerCase().endsWith('.dwg')) {
-      setCadImportStatus({
-        type: 'error',
-        message:
-          lang === 'fr'
-            ? 'Veuillez sélectionner un fichier .DWG valide.'
-            : 'Please select a valid .DWG file.',
-      });
-      e.target.value = '';
-      return;
-    }
-
-    setImportingDwg(true);
-    setCadImportStatus(null);
-    try {
-      const base64 = await fileToBase64(file);
-      const res = await bridgeApi.importDwgFile(file.name, base64);
-      setCadImportStatus({
-        type: 'success',
-        message:
-          lang === 'fr'
-            ? `DWG « ${file.name} » lu via ${res.engine} : ${res.plan.zones.length} zones + ${res.plan.backgroundEntities.length} entités extraites.`
-            : `Read DWG "${file.name}" via ${res.engine}: ${res.plan.zones.length} zones + ${res.plan.backgroundEntities.length} entities extracted.`,
-      });
-      await onServerPlanActivated(res.plan);
-    } catch (err) {
-      setCadImportStatus({
-        type: 'error',
-        message: (err as Error).message,
-      });
-    } finally {
-      setImportingDwg(false);
-      e.target.value = '';
-    }
-  };
-
-  const handleReadActiveAutoCad = async () => {
-    setReadingActiveDwg(true);
-    setCadImportStatus(null);
-    try {
-      const res = await bridgeApi.readActiveAutoCadDwg();
-      setCadImportStatus({
-        type: 'success',
-        message:
-          lang === 'fr'
-            ? `DWG actif « ${res.plan.document.name} » synchronisé depuis AutoCAD (${res.plan.zones.length} zones).`
-            : `Synced active DWG "${res.plan.document.name}" from AutoCAD (${res.plan.zones.length} zones).`,
-      });
-      await onServerPlanActivated(res.plan);
-    } catch (err) {
-      setCadImportStatus({
-        type: 'error',
-        message: (err as Error).message,
-      });
-    } finally {
-      setReadingActiveDwg(false);
-    }
-  };
-
-  const handleDxfUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (!file.name.toLowerCase().endsWith('.dxf')) {
-      setCadImportStatus({
-        type: 'error',
-        message:
-          lang === 'fr'
-            ? 'Veuillez sélectionner un fichier .DXF valide.'
-            : 'Please select a valid .DXF file.',
-      });
-      e.target.value = '';
-      return;
-    }
-
-    try {
-      const text = await file.text();
-      const parsed = parseDxfToPlanDocument(text, file.name);
-      await onImportPlan(parsed);
-      setCadImportStatus({
-        type: 'success',
-        message:
-          lang === 'fr'
-            ? `DXF « ${file.name} » analysé : ${parsed.zones.length} zones vectorielles extraites (${parsed.document.units}).`
-            : `Parsed DXF "${file.name}": ${parsed.zones.length} closed vector zones extracted (${parsed.document.units}).`,
-      });
-    } catch (err) {
-      setCadImportStatus({
-        type: 'error',
-        message: `DXF error: ${(err as Error).message}`,
-      });
-    } finally {
-      e.target.value = '';
-    }
-  };
 
   const handleJsonUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -1044,82 +923,24 @@ export function BridgeAndValidationView({
               </div>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
                 {lang === 'fr'
-                  ? 'Le format .DWG est lu nativement par la DLL .bundle (AutoCAD ouvert ou accoreconsole.exe). Le format .DXF ASCII est analysé sans AutoCAD.'
-                  : 'Binary .DWG files are decoded natively via the .bundle DLL (live AutoCAD or accoreconsole.exe). ASCII .DXF files are parsed standalone.'}
+                  ? 'Un seul bouton « Import Drawing » pour tous les formats : DWG ouvert dans AutoCAD ou fichier .dwg du poste AutoCAD (conversion DXF temporaire via Database.DxfOut, calques/textes/poignées/unités conservés), fichier .dwg local (DLL Bridge / accoreconsole) ou fichier .dxf ASCII (analysé sans AutoCAD).'
+                  : 'A single "Import Drawing" button for every format: DWG open in AutoCAD or a .dwg path on the AutoCAD workstation (temporary DXF via Database.DxfOut, layers/texts/handles/units preserved), local .dwg file (Bridge DLL / accoreconsole), or ASCII .dxf file (parsed without AutoCAD).'}
               </p>
 
               <div className="flex flex-wrap gap-2">
-                <input
-                  ref={dwgFileInputRef}
-                  type="file"
-                  accept=".dwg"
-                  onChange={handleDwgUpload}
-                  className="hidden"
-                />
-                <button
-                  type="button"
-                  disabled={importingDwg || readingActiveDwg}
-                  onClick={() => dwgFileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium disabled:opacity-50 cursor-pointer"
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                  <span>
-                    {importingDwg
-                      ? lang === 'fr'
-                        ? 'Lecture .DWG en cours...'
-                        : 'Reading .DWG...'
-                      : lang === 'fr'
-                        ? 'Importer .DWG (Bridge DLL)'
-                        : 'Import .DWG (Bridge DLL)'}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={readingActiveDwg || importingDwg}
-                  onClick={handleReadActiveAutoCad}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded border border-sky-300 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/60 text-xs font-medium disabled:opacity-50 cursor-pointer"
-                >
-                  <Zap className="w-3.5 h-3.5" />
-                  <span>
-                    {readingActiveDwg
-                      ? lang === 'fr'
-                        ? 'Extraction AutoCAD...'
-                        : 'Extracting...'
-                      : lang === 'fr'
-                        ? 'Lire DWG ouvert dans AutoCAD'
-                        : 'Read Open DWG from AutoCAD'}
-                  </span>
-                </button>
-
-                <input
-                  ref={dxfFileInputRef}
-                  type="file"
-                  accept=".dxf"
-                  onChange={handleDxfUpload}
-                  className="hidden"
-                />
-                <button
-                  type="button"
-                  onClick={() => dxfFileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-900 cursor-pointer"
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                  <span>{lang === 'fr' ? 'Importer .DXF' : 'Import .DXF'}</span>
-                </button>
+                {onOpenImportDrawing && (
+                  <button
+                    type="button"
+                    onClick={onOpenImportDrawing}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded bg-slate-900 dark:bg-sky-600 hover:bg-slate-800 dark:hover:bg-sky-500 text-white text-xs font-medium cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>
+                      {lang === 'fr' ? 'Importer un dessin (DWG & DXF)' : 'Import Drawing (DWG & DXF)'}
+                    </span>
+                  </button>
+                )}
               </div>
-
-              {cadImportStatus && (
-                <p
-                  className={`text-xs rounded px-3 py-2 border whitespace-pre-wrap ${
-                    cadImportStatus.type === 'error'
-                      ? 'text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900'
-                      : 'text-sky-700 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/40 border-sky-200 dark:border-sky-900'
-                  }`}
-                >
-                  {cadImportStatus.message}
-                </p>
-              )}
             </div>
 
             {/* Section 2: Strictly Separated JSON IR v1.0 Import / Export */}

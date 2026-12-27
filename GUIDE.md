@@ -87,20 +87,21 @@ npm run dist:win
 
 ## 4. Importer et lire des fichiers CAD (.DWG, .DXF) et .JSON (séparés)
 
-L’interface sépare strictement **l’import CAD natif (`.DWG` / `.DXF`)** de **l’échange `.JSON` (Contrat IR v1.0)** dans l’onglet **Bridge & Technique** :
+L’interface propose **un seul bouton « Import Drawing »** (gestionnaire de plans, à côté du sélecteur de document, ainsi que dans l’onglet **Bridge & Technique → Import CAD natif**) pour tous les dessins **`.DWG` et `.DXF`** — plus de boutons séparés par format. La modale détecte la source/format choisi :
 
-### Méthode A — Importer un fichier `.DWG` natif (via Bridge DLL `.bundle`)
-1. Assurez-vous d’avoir déployé le plugin AutoCAD une fois via `npm run bridge:deploy` (ou le bouton **Déployer dans AutoCAD**).
-2. Dans **Bridge & Technique → Import CAD natif (.DWG AutoCAD Bridge & .DXF)** :
-   - Cliquez sur **Importer .DWG (Bridge DLL)** et sélectionnez votre fichier `.dwg` :
-     - Si AutoCAD est ouvert avec le Bridge actif, la DLL `.bundle` lit directement le `.dwg` via `POST /api/dwg/read` (`Database.ReadDwgFile`).
-     - Si AutoCAD est fermé, le serveur lance automatiquement **`accoreconsole.exe`** en tâche de fond avec la DLL `.bundle` déployée (`EXPORTPLANJSONTO`) pour extraire toute la géométrie et les entités de fond.
-   - Ou cliquez sur **Lire DWG ouvert dans AutoCAD** pour synchroniser instantanément le dessin actuellement actif dans AutoCAD.
+- **DWG ouvert dans AutoCAD (via Bridge)** : le Bridge exporte le document actif (`MdiActiveDocument`) en DXF temporaire via `Database.DxfOut` ;
+- **Fichier `.dwg` sur le poste AutoCAD (chemin, via Bridge)** : `ReadDwgFile` + `DxfOut` en `SideDatabase`, **sans ouvrir** AutoCAD (option *« Ouvrir aussi le DWG dans AutoCAD »* → `POST /api/v1/document/open`, lecture seule par défaut) ;
+- **Fichier `.dwg` ou `.dxf` local** : format détecté automatiquement — `.dwg` lu nativement par la DLL `.bundle` (`POST /api/dwg/read`, ou `accoreconsole.exe` si AutoCAD est fermé), `.dxf` ASCII analysé directement dans le navigateur (`src/cad/dxfParser.ts`, sans AutoCAD).
 
-### Méthode B — Importer directement un fichier `.DXF` (sans AutoCAD)
-1. Dans AutoCAD (ou tout logiciel CAO), exportez votre dessin au format **AutoCAD DXF** (`ASCII DXF`).
-2. Dans **Bridge & Technique → Import CAD natif**, cliquez sur **Importer .DXF**.
-   - Le parseur (`src/cad/dxfParser.ts`) lit les entités `LWPOLYLINE`, `POLYLINE`, `CIRCLE`, `ARC`, `LINE`, `TEXT`, `MTEXT`, les `bulges` (arcs dans polylignes), les calques (`$INSUNITS`, `LAYER`) et calcule les surfaces/périmètres exacts dans le viewer SVG.
+Pour les modes Bridge, le DXF temporaire (haute précision, `precision = 16`, version courante) est renvoyé au navigateur puis injecté dans `dxfParser.ts` : **calques, textes, blocs, poignées DWG et unités (`$INSUNITS`) sont conservés**, puis le plan est activé/persisté comme un import classique.
+
+| Étape | Endpoint Bridge (C#) | Endpoint serveur (workspace) |
+| --- | --- | --- |
+| Ouvrir / activer un DWG (optionnel) | `POST /api/v1/document/open` `{ path, readOnly }` | (via l’étape suivante) |
+| Exporter en DXF temporaire | `POST /api/v1/document/export-dxf` `{ source: "active"\|"path", sourcePath?, outputPath?, returnContent: true, precision? }` | `POST /api/cad/import-dwg-via-bridge` `{ source, sourcePath?, openInAutoCad?, readOnly? }` → `{ dxfBase64, fileName, dxfBytes }` |
+| Fichier `.dwg` local | `POST /api/dwg/read` | `POST /api/cad/import-dwg` (base64) |
+
+Notes : sans `returnContent`, le Bridge écrit simplement le DXF à `outputPath` sur le poste Windows. Le retour inline est limité à 64 Mo de DXF. **Sans AutoCAD Windows** (navigateur seul ou serveur Linux), le `.dwg` binaire reste illisible : importez un `.DXF` (même bouton, source « Fichier local ») ou convertissez d’abord via ODA File Converter / LibreDWG. Après mise à jour du code C#, redéployez la DLL (`npm run bridge:deploy`, AutoCAD fermé).
 
 ### Méthode C — Importer / Exporter un fichier `.JSON` (Contrat IR v1.0)
 1. Depuis AutoCAD avec le plugin chargé, lancez `EXPORTPLANJSON` (plan complet) ou `EXPORTSELECTEDJSON` (sélection manuelle).

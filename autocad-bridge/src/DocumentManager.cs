@@ -12,18 +12,18 @@ namespace Kjl.AutoCadBridge
     {
         private sealed class QueuedWorkItem
         {
-            private readonly Action<Document> _execute;
+            private readonly Action<Document?> _execute;
             private readonly Func<bool> _isCancelled;
 
             public bool IsCancelled => _isCancelled();
 
-            public QueuedWorkItem(Action<Document> execute, Func<bool> isCancelled)
+            public QueuedWorkItem(Action<Document?> execute, Func<bool> isCancelled)
             {
                 _execute = execute;
                 _isCancelled = isCancelled;
             }
 
-            public void Run(Document doc) => _execute(doc);
+            public void Run(Document? doc) => _execute(doc);
         }
 
         private readonly DiagnosticLogger _logger;
@@ -90,20 +90,25 @@ namespace Kjl.AutoCadBridge
             try
             {
                 var doc = ActiveDocument;
-                if (doc == null) return;
-
-                try
+                if (doc != null)
                 {
-                    // Never interrupt active commands or locked documents (prevents *Annuler* loops)
-                    if (!string.IsNullOrEmpty(doc.CommandInProgress))
+                    try
+                    {
+                        // Never interrupt active commands or locked documents (prevents *Annuler* loops)
+                        if (!string.IsNullOrEmpty(doc.CommandInProgress))
+                            return;
+                        if (doc.LockMode() != DocumentLockMode.NotLocked)
+                            return;
+                    }
+                    catch
+                    {
                         return;
-                    if (doc.LockMode() != DocumentLockMode.NotLocked)
-                        return;
+                    }
                 }
-                catch
-                {
-                    return;
-                }
+                // doc == null (AutoCAD open with no DWG): still drain the queue so
+                // document-less work can run — e.g. POST /api/v1/document/open and
+                // the SideDatabase DXF export. Work that needs the active document
+                // receives null and fails with its own explicit error.
 
                 // Drain expired items without touching document locks; run at most one live item per tick
                 while (_idleQueue.TryDequeue(out var item))
@@ -132,16 +137,23 @@ namespace Kjl.AutoCadBridge
             var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
             int cancelled = 0;
 
-            void ExecuteWork(Document doc)
+            void ExecuteWork(Document? doc)
             {
                 if (Volatile.Read(ref cancelled) != 0) return;
                 try
                 {
-                    using var docLock = requireWriteLock
-                        ? doc.LockDocument()
-                        : doc.LockDocument(DocumentLockMode.Read, "", "", false);
-                    var result = work(doc);
-                    tcs.TrySetResult(result);
+                    // No document lock when AutoCAD has no DWG open (doc == null):
+                    // the work itself decides whether that is acceptable.
+                    IDisposable? docLock = doc == null
+                        ? null
+                        : requireWriteLock
+                            ? doc.LockDocument()
+                            : doc.LockDocument(DocumentLockMode.Read, "", "", false);
+                    using (docLock)
+                    {
+                        var result = work(doc!);
+                        tcs.TrySetResult(result);
+                    }
                 }
                 catch (Autodesk.AutoCAD.Runtime.Exception acadEx)
                 {
